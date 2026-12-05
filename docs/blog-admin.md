@@ -15,7 +15,7 @@ is the plan it was built from, stage by stage; this page is how it fits together
 | `blog-ai.yml` in blog-private | AI jobs: generate, revise and new covers, the weekly draft included. Runs `scripts/blog-admin/ai-job.mjs` with the private material |
 | `public/admin-sw.js` | The service worker: notifications on the devices allowed in Settings, and the app's own files kept for opening offline |
 | `public/admin.webmanifest`, `public/admin-icons/` | The installed app: its icons (drawn by `scripts/admin-icons.mjs`), long-press shortcuts and the share target |
-| `scripts/blog-draft/` | The AI's building blocks: the prompts, the OpenAI client, the write and check loop, the cover, and the research tools |
+| `scripts/blog-draft/` | The AI's building blocks: the prompts, the OpenAI client, the write and check loop, the cover, the research tools and the images it takes from GitHub |
 | `src/lib/post-checks.mjs` | The writing guide's rules, shared by the editor and the AI jobs |
 | `src/lib/post-file.mjs` | Reading and writing a post's `index.md` |
 | `src/lib/private-notes.mjs` | The format of the ideas and style lessons files in blog-private, and saving them on GitHub |
@@ -100,6 +100,32 @@ it alone, without the usual shortlist across categories, and never skips it.
   anecdote (21 November 2026). The brief's `max_words` lets such a post run past the usual
   2,500-word check, up to 6,000. The job stores it on the post as `maxWords`, which the editor's
   checks and later revisions use.
+
+## Images from GitHub
+
+The AI can put screenshots in a post's body, taken from the docs of Keith's public repositories.
+Until 5 December 2026 it couldn't: its prompts said no images exist yet, and the checks rejected
+any it referenced, so a revision asking for images still came back without any, and the
+DigiMem and Backtrack screenshots went in by hand.
+
+- **`list_images`** (`scripts/blog-draft/github.mjs`) is a research tool. It reads a repository's
+  README and docs (30 Markdown files at most, README and `docs/` first) and returns the PNG,
+  JPEG, WebP and AVIF images they show, each with the documents, sections and alt text it
+  appears with there. It also lists the image files no doc shows, those beside the docs' images
+  first, since mockups and plans live elsewhere.
+- **Generate.** For a post about a repository, the research chooses up to six in the brief's
+  `images`. The job fetches them, re-encodes each as WebP at no more than 2,400 px a side, as the
+  editor does with an upload, and names them the same way (`home-syncing-lhh0.webp`). The writing
+  passes see them as `available_images` and may reference only those.
+- **Revise.** A revision has no research stage, so it looks for images only when Keith's request,
+  comments, answers or new notes mention images, screenshots or pictures ("photos" doesn't count,
+  since DigiMem is about them). A short search with the GitHub tools picks them, at low effort.
+- Only the images the final body uses go to the post's files in the bucket. The AI notes say which
+  file each came from and that its alt text needs checking: the model never sees the image, so its
+  alt text comes from the docs or, for an image no doc shows, from the file's name.
+
+The checks now also flag an image with no alt text, or with the editor's "Describe the image"
+placeholder, which went live on all eight of those hand-added screenshots.
 
 ## Notifications
 

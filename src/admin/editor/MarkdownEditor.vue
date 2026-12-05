@@ -10,6 +10,7 @@ import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
 import { markdown } from '@codemirror/lang-markdown';
 import { lintGutter, setDiagnostics } from '@codemirror/lint';
 import { tags } from '@lezer/highlight';
+import { IMAGE_ALT_PLACEHOLDER } from '../../lib/post-checks.mjs';
 import Icon from '../Icon.vue';
 
 const props = defineProps({
@@ -165,7 +166,7 @@ function insertBlock(text, select = null) {
   view.focus();
 }
 
-const insertImage = (name) => insertBlock(`![Describe the image](./${name})`, 'Describe the image');
+const insertImage = (name) => insertBlock(`![${IMAGE_ALT_PLACEHOLDER}](./${name})`, IMAGE_ALT_PLACEHOLDER);
 
 const tools = [
   { label: 'Heading', icon: 'heading', run: () => prefixLines('## ') },

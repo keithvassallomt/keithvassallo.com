@@ -2,6 +2,8 @@
 // only, so nothing from a private repository can end up in a post, and they refuse the
 // repositories listed in the private excluded-repos.txt.
 
+import { posix } from 'node:path';
+
 const API = process.env.GITHUB_API_URL || 'https://api.github.com';
 export const OWNER = 'keithvassallomt';
 
@@ -9,16 +11,27 @@ const README_LIMIT = 20_000;
 const FILE_LIMIT = 30_000;
 const PATCH_LIMIT = 3_000;
 
+// The images list_images offers: the formats the site takes for a post's body. SVG is left
+// out, since it can carry scripts, and so is GIF, which the site would flatten.
+const IMAGE_FILE = /\.(png|jpe?g|webp|avif)$/i;
+// Smaller files are badges and icons, not screenshots
+const MIN_IMAGE_BYTES = 8_000;
+const MAX_IMAGE_BYTES = 15_000_000;
+// The Markdown files list_images reads for the images they show, README and docs/ first
+const MAX_DOCS = 30;
+const MAX_IMAGES_LISTED = 60;
+const SKIPPED_DIRS = /(^|\/)(node_modules|vendor|third_party|\.github)\//;
+
 class ToolError extends Error {}
 
 export function clip(text, limit) {
   return text.length <= limit ? text : `${text.slice(0, limit)}\n[truncated: ${text.length - limit} more characters]`;
 }
 
-async function api(path, { raw = false } = {}) {
+async function api(path, { raw = false, binary = false } = {}) {
   const res = await fetch(`${API}${path}`, {
     headers: {
-      accept: raw ? 'application/vnd.github.raw+json' : 'application/vnd.github+json',
+      accept: raw || binary ? 'application/vnd.github.raw+json' : 'application/vnd.github+json',
       authorization: `Bearer ${process.env.GITHUB_TOKEN}`,
       'x-github-api-version': '2022-11-28',
       'user-agent': 'keithvassallo.com-blog-draft',
@@ -26,10 +39,76 @@ async function api(path, { raw = false } = {}) {
   });
   if (res.status === 404) return null;
   if (!res.ok) throw new ToolError(`GitHub returned ${res.status} for ${path}`);
+  if (binary) return Buffer.from(await res.arrayBuffer());
   return raw ? res.text() : res.json();
 }
 
 const encodePath = (path) => path.split('/').filter(Boolean).map(encodeURIComponent).join('/');
+
+/** The nearest heading above each line of a Markdown file. */
+function headingsByLine(text) {
+  let heading = null;
+  return text.split('\n').map((line) => {
+    const match = /^#{1,6}\s+(.+?)\s*#*\s*$/.exec(line);
+    if (match) heading = match[1];
+    return heading;
+  });
+}
+
+/**
+ * The images a Markdown file shows, as Markdown (`![alt](src "title")`) or as HTML
+ * (`<img src alt>`), each with its alt text, title and the section it sits in.
+ */
+export function imagesInMarkdown(text) {
+  const headings = headingsByLine(text);
+  const lineAt = (index) => text.slice(0, index).split('\n').length - 1;
+  const found = [];
+  for (const match of text.matchAll(/!\[([^\]]*)\]\(\s*<?([^\s)>]+)>?(?:\s+["']([^"']*)["'])?\s*\)/g)) {
+    found.push({ src: match[2], alt: match[1].trim(), title: match[3]?.trim() || null, section: headings[lineAt(match.index)] });
+  }
+  for (const match of text.matchAll(/<img\b[^>]*>/gi)) {
+    const attribute = (name) => new RegExp(`\\b${name}\\s*=\\s*(["'])(.*?)\\1`, 'i').exec(match[0])?.[2]?.trim() ?? null;
+    const src = attribute('src');
+    if (src) found.push({ src, alt: attribute('alt') ?? '', title: attribute('title'), section: headings[lineAt(match.index)] });
+  }
+  return found;
+}
+
+/**
+ * Where an image a document shows lives in `repo`: a path relative to the document or the
+ * repository's root, or a raw or blob URL into the same repository. Null for anything else.
+ */
+export function resolveImage(src, doc, repo) {
+  if (/^https?:\/\//i.test(src)) {
+    let url;
+    try {
+      url = new URL(src);
+    } catch {
+      return null;
+    }
+    const parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent);
+    const sameRepo = parts[0]?.toLowerCase() === OWNER.toLowerCase() && parts[1]?.toLowerCase() === repo.toLowerCase();
+    if (!sameRepo) return null;
+    // raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>, with the ref possibly refs/heads/<branch>
+    if (url.hostname === 'raw.githubusercontent.com') {
+      const rest = parts[2] === 'refs' && parts[3] === 'heads' ? parts.slice(5) : parts.slice(3);
+      return rest.length ? rest.join('/') : null;
+    }
+    // github.com/<owner>/<repo>/blob|raw/<ref>/<path>
+    if (url.hostname === 'github.com' && ['blob', 'raw'].includes(parts[2])) return parts.length > 4 ? parts.slice(4).join('/') : null;
+    return null;
+  }
+  if (/^[a-z][a-z0-9+.-]*:/i.test(src) || src.startsWith('//') || src.startsWith('#')) return null;
+  let decoded;
+  try {
+    decoded = decodeURIComponent(src.replace(/[?#].*$/, ''));
+  } catch {
+    return null;
+  }
+  const joined = decoded.startsWith('/') ? decoded.slice(1) : posix.join(posix.dirname(doc), decoded);
+  const normal = posix.normalize(joined);
+  return normal.startsWith('..') || normal === '.' ? null : normal;
+}
 
 export function createGitHubTools(excluded) {
   const repos = new Map();
@@ -103,6 +182,48 @@ export function createGitHubTools(excluded) {
         })),
         tags: (tags ?? []).map((tag) => tag.name),
         readme: readme ? clip(readme, README_LIMIT) : null,
+      };
+    },
+
+    async list_images({ repo: name }) {
+      const repo = await publicRepo(name);
+      const tree = await api(`/repos/${OWNER}/${name}/git/trees/${encodeURIComponent(repo.default_branch)}?recursive=1`);
+      const blobs = (tree?.tree ?? []).filter((entry) => entry.type === 'blob' && !SKIPPED_DIRS.test(entry.path));
+      const sizes = new Map(blobs.map((entry) => [entry.path, entry.size]));
+      const rank = (path) => (/^readme\.md$/i.test(path) ? 0 : path.startsWith('docs/') ? 1 : 2 + path.split('/').length);
+      const docs = blobs
+        .filter((entry) => /\.(md|markdown|mdx)$/i.test(entry.path))
+        .map((entry) => entry.path)
+        .sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))
+        .slice(0, MAX_DOCS);
+      const texts = await Promise.all(docs.map((doc) => api(`/repos/${OWNER}/${name}/contents/${encodePath(doc)}`, { raw: true })));
+      // Each image once, in the order the docs show it, with every place it appears
+      const images = new Map();
+      docs.forEach((doc, index) => {
+        for (const found of imagesInMarkdown(texts[index] ?? '')) {
+          const path = resolveImage(found.src, doc, name);
+          const size = path ? sizes.get(path) : undefined;
+          if (!path || !IMAGE_FILE.test(path) || size === undefined || size < MIN_IMAGE_BYTES || size > MAX_IMAGE_BYTES) continue;
+          if (!images.has(path)) images.set(path, { path, size_kb: Math.round(size / 1000), shown_in: [] });
+          const entry = images.get(path);
+          if (entry.shown_in.length < 3) entry.shown_in.push({ doc, section: found.section, alt: found.alt, title: found.title });
+        }
+      });
+      const shown = [...images.values()];
+      // Files beside the docs' own images are most likely real screenshots too, so they come
+      // first, ahead of plans and mockups elsewhere in the repository
+      const shownDirs = new Set(shown.map((image) => posix.dirname(image.path)));
+      const otherRank = (path) => (shownDirs.has(posix.dirname(path)) ? 0 : path.startsWith('docs/') ? 1 : 2 + path.split('/').length);
+      const others = blobs
+        .filter((entry) => IMAGE_FILE.test(entry.path) && !images.has(entry.path) && entry.size >= 20_000 && entry.size <= MAX_IMAGE_BYTES)
+        .map((entry) => entry.path)
+        .sort((a, b) => otherRank(a) - otherRank(b) || a.localeCompare(b));
+      return {
+        repo: name,
+        images: shown.slice(0, MAX_IMAGES_LISTED),
+        ...(shown.length > MAX_IMAGES_LISTED ? { more_images: shown.length - MAX_IMAGES_LISTED } : {}),
+        other_image_files: others.slice(0, 30),
+        ...(others.length > 30 ? { more_other_files: others.length - 30 } : {}),
       };
     },
 
@@ -199,7 +320,20 @@ export function createGitHubTools(excluded) {
     }
   }
 
-  return { definitions: TOOL_DEFINITIONS, run };
+  /**
+   * One image file's bytes from a public repository, for a post's body. Not a tool: the job
+   * fetches the images the model chose, once it has chosen them.
+   */
+  async function imageBytes(name, path) {
+    await publicRepo(name);
+    if (typeof path !== 'string' || !IMAGE_FILE.test(path)) throw new ToolError(`${path} is not a PNG, JPEG, WebP or AVIF image`);
+    const bytes = await api(`/repos/${OWNER}/${name}/contents/${encodePath(path)}`, { binary: true });
+    if (!bytes) throw new ToolError(`${path} does not exist in ${name}`);
+    if (bytes.length > MAX_IMAGE_BYTES) throw new ToolError(`${path} is larger than ${MAX_IMAGE_BYTES / 1e6} MB`);
+    return bytes;
+  }
+
+  return { definitions: TOOL_DEFINITIONS, run, imageBytes };
 }
 
 function summariseCommit(commit) {
@@ -230,6 +364,11 @@ const TOOL_DEFINITIONS = [
   tool(
     'get_repository',
     'Overview of one repository: metadata, languages, top-level files, the 15 latest commits, recent releases and tags, and the README.',
+    { repo: repoParam },
+  ),
+  tool(
+    'list_images',
+    "The screenshots and diagrams a repository's README and docs show, each with its path, the documents and sections it appears in, and the alt text and title it has there. Also lists other image files the docs don't show, those beside the docs' images first.",
     { repo: repoParam },
   ),
   tool('list_directory', 'Lists the files and folders at a path in a repository. Use "" for the root.', {

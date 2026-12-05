@@ -60,6 +60,7 @@ const { buildSite, checkPost, checkSlug, shingles, wordLimit } = await import('.
 const { bullets, loadPrivate, loadSite, model, postFile, reasoning, requireEnv, runSummary } = await import('../blog-draft/context.mjs');
 const { COVER_FILE, generateCover } = await import('../blog-draft/cover.mjs');
 const { createGitHubTools } = await import('../blog-draft/github.mjs');
+const { asksForImages, imagesUsed, prepareImages } = await import('../blog-draft/images.mjs');
 const { outputText, respond, trace, usage } = await import('../blog-draft/openai.mjs');
 const prompts = await import('../blog-draft/prompts.mjs');
 const { writeUntilClean } = await import('../blog-draft/writer.mjs');
@@ -97,6 +98,8 @@ const stage = (name, label) => {
 // ---- the post folder the build checks --------------------------------------------------
 
 let writtenDir = null;
+// Screenshots this run fetched from Keith's repositories for the body (scripts/blog-draft/images.mjs)
+let fetchedImages = [];
 
 function removePost() {
   if (writtenDir) rmSync(writtenDir, { recursive: true, force: true });
@@ -108,7 +111,7 @@ function writePost(post, { cover = false, files = [], frontmatter = {} } = {}) {
   removePost();
   writtenDir = path.dirname(postFile(siteDir, post.slug));
   mkdirSync(writtenDir, { recursive: true });
-  for (const file of files) writeFileSync(path.join(writtenDir, file.name), file.data);
+  for (const file of [...files, ...fetchedImages]) writeFileSync(path.join(writtenDir, file.name), file.data);
   const fields = {
     ...post,
     cover: cover ? COVER_FILE : (post.cover ?? null),
@@ -121,46 +124,22 @@ function writePost(post, { cover = false, files = [], frontmatter = {} } = {}) {
 // ---- research --------------------------------------------------------------------------
 
 /**
- * @param {{ topic: string, roughDraft: string, mode: { requested: boolean, canAsk: boolean, resumed: boolean, aiChooses: boolean }, earlier: object | null }} run
+ * Lets the model use the GitHub tools until it calls `submit`, then returns that call's
+ * arguments. Past `maxToolCalls`, it has to submit. Null if it never does.
  */
-async function research({ topic, roughDraft, mode, earlier }) {
-  const maxToolCalls = mode.resumed ? RESUMED_TOOL_CALLS : MAX_TOOL_CALLS;
-  const tools = [...github.definitions, prompts.briefTool(categoryIds, prompts.researchDecisions(mode)), { type: 'web_search' }];
-  const input = [
-    {
-      role: 'user',
-      content: prompts.researchInput({
-        today,
-        catalogue,
-        categories,
-        drafts: choice.drafts ?? [],
-        briefs: briefs.slice(-12).reverse(),
-        notes,
-        topic,
-        roughDraft,
-        earlier,
-      }),
-    },
-  ];
+async function withTools({ instructions: system, content, tools, submit, maxToolCalls, effort = reasoning, maxOutput = 64_000, nudge }) {
+  const input = [{ role: 'user', content }];
   let toolCalls = 0;
   let toolChoice = 'auto';
   for (let round = 1; round <= MAX_ROUNDS; round++) {
-    const response = await respond({
-      model,
-      reasoning,
-      instructions: prompts.researchInstructions({ instructions, maxToolCalls, ...mode }),
-      input,
-      tools,
-      tool_choice: toolChoice,
-      max_output_tokens: 64_000,
-    });
+    const response = await respond({ model, reasoning: effort, instructions: system, input, tools, tool_choice: toolChoice, max_output_tokens: maxOutput });
     input.push(...response.output);
     const calls = response.output.filter((item) => item.type === 'function_call');
-    const submitted = calls.find((call) => call.name === 'submit_brief');
+    const submitted = calls.find((call) => call.name === submit);
     if (submitted) return JSON.parse(submitted.arguments);
     if (!calls.length) {
-      input.push({ role: 'user', content: 'Call submit_brief now with your decision.' });
-      toolChoice = { type: 'function', name: 'submit_brief' };
+      input.push({ role: 'user', content: nudge });
+      toolChoice = { type: 'function', name: submit };
       continue;
     }
     for (const call of calls) {
@@ -170,9 +149,79 @@ async function research({ topic, roughDraft, mode, earlier }) {
       publicTexts.push(output);
       input.push({ type: 'function_call_output', call_id: call.call_id, output });
     }
-    if (toolCalls >= maxToolCalls) toolChoice = { type: 'function', name: 'submit_brief' };
+    if (toolCalls >= maxToolCalls) toolChoice = { type: 'function', name: submit };
   }
-  throw new Error(`The research stage did not submit a brief within ${MAX_ROUNDS} rounds`);
+  return null;
+}
+
+/**
+ * @param {{ topic: string, roughDraft: string, mode: { requested: boolean, canAsk: boolean, resumed: boolean, aiChooses: boolean }, earlier: object | null }} run
+ */
+async function research({ topic, roughDraft, mode, earlier }) {
+  const maxToolCalls = mode.resumed ? RESUMED_TOOL_CALLS : MAX_TOOL_CALLS;
+  const brief = await withTools({
+    instructions: prompts.researchInstructions({ instructions, maxToolCalls, ...mode }),
+    content: prompts.researchInput({
+      today,
+      catalogue,
+      categories,
+      drafts: choice.drafts ?? [],
+      briefs: briefs.slice(-12).reverse(),
+      notes,
+      topic,
+      roughDraft,
+      earlier,
+    }),
+    tools: [...github.definitions, prompts.briefTool(categoryIds, prompts.researchDecisions(mode)), { type: 'web_search' }],
+    submit: 'submit_brief',
+    maxToolCalls,
+    nudge: 'Call submit_brief now with your decision.',
+  });
+  if (!brief) throw new Error(`The research stage did not submit a brief within ${MAX_ROUNDS} rounds`);
+  return brief;
+}
+
+const IMAGE_SEARCH_TOOL_CALLS = 12;
+
+/**
+ * For a revision whose feedback asks for images: finds them in Keith's repositories and
+ * fetches them. Returns notes for Keith; a failure here leaves the revision without new images
+ * rather than stopping it.
+ */
+async function findImages({ title, body, feedback, notes: postNotes, taken }) {
+  trace.stage = 'Images';
+  console.log('Finding images, since the feedback asks for them');
+  try {
+    const found = await withTools({
+      instructions: prompts.imageSearchInstructions({ maxToolCalls: IMAGE_SEARCH_TOOL_CALLS }),
+      content: prompts.imageSearchInput({ title, body, feedback, notes: postNotes }),
+      tools: [...github.definitions, prompts.imagesTool()],
+      submit: 'submit_images',
+      maxToolCalls: IMAGE_SEARCH_TOOL_CALLS,
+      effort: { effort: 'low' },
+      maxOutput: 16_000,
+      nudge: 'Call submit_images now.',
+    });
+    if (!found) return ['The image search never finished, so no images were added.'];
+    const prepared = await prepareImages(found.images, github, taken);
+    fetchedImages = prepared.images;
+    return [...(found.note?.trim() ? [found.note.trim()] : []), ...prepared.notes];
+  } catch (error) {
+    return [`The image search failed (${error.message.slice(0, 200)}), so no images were added.`];
+  } finally {
+    trace.stage = 'Revision';
+  }
+}
+
+/** Puts the images the body uses in the post's files, and says which were used, for Keith. */
+async function saveImages(body) {
+  const used = imagesUsed(body, fetchedImages);
+  for (const image of used) await putObject(`posts/${job.postId}/${image.name}`, image.data, 'image/webp');
+  const unused = fetchedImages.length - used.length;
+  return [
+    ...used.map((image) => `Added ${image.source} from GitHub as ./${image.name}. Check its alt text.`),
+    ...(unused ? [`${unused} of the ${fetchedImages.length} images fetched from GitHub weren't used.`] : []),
+  ];
 }
 
 // ---- writing ---------------------------------------------------------------------------
@@ -190,7 +239,7 @@ async function draft(brief, roughDraft, notes, maxWords) {
   // The shortlist and the reasons for choosing stay out of the writing stages: they only need
   // the topic, the evidence and Keith's own words, which the brief alone would paraphrase
   const { chosen, evidence, questions_for_keith } = brief;
-  const context = { today, catalogue, categories, brief: { chosen, evidence, questions_for_keith }, projects, samples, roughDraft, notes };
+  const context = { today, catalogue, categories, brief: { chosen, evidence, questions_for_keith }, projects, samples, roughDraft, notes, images: fetchedImages };
   const pass = (content, { story = false } = {}) =>
     writeUntilClean({
       request: {
@@ -399,6 +448,7 @@ function briefMarkdown(brief, outcome, post, problems) {
     '',
     bullets(brief.evidence.map((item) => `[${item.status}] ${item.claim}: ${item.source}`)),
     '',
+    ...(brief.images?.length ? ['## Images', '', bullets(brief.images.map((image) => `${image.repo}/${image.path} (${image.section}): ${image.shows}`)), ''] : []),
     '## Questions for Keith',
     '',
     bullets([...brief.questions_for_keith, ...(post?.notes_for_keith ?? [])]),
@@ -467,7 +517,9 @@ async function generate() {
   const mode = { requested, canAsk: requested && !resumed && !aiChooses, resumed, aiChooses };
   // A run after Keith answered starts from the evidence the run that asked him gathered
   const earlierBrief = resumed ? ((await getJson(`ai/${job.postId}/${choice.resumeFrom}.json`))?.brief ?? null) : null;
-  const earlier = earlierBrief ? { evidence: earlierBrief.evidence, angles_offered: earlierBrief.ask?.angles ?? [], best_guess: earlierBrief.chosen } : null;
+  const earlier = earlierBrief
+    ? { evidence: earlierBrief.evidence, images: earlierBrief.images ?? [], angles_offered: earlierBrief.ask?.angles ?? [], best_guess: earlierBrief.chosen }
+    : null;
   await stage('researching', 'Research');
   console.log(`Researching (${catalogue.length} posts, ${notes.length} notes${topic ? ', with notes for this post' : ''}${roughDraft ? ', from a rough draft' : ''}${earlier ? ', after Keith answered' : ''})`);
   const brief = await research({ topic, roughDraft, mode, earlier });
@@ -485,7 +537,9 @@ async function generate() {
     return { status: 'done', stage: 'skipped', outcome: 'skip', reason: brief.reason };
   }
 
-  console.log(`Chosen: ${brief.chosen.working_title} (${brief.evidence.length} pieces of evidence)`);
+  console.log(`Chosen: ${brief.chosen.working_title} (${brief.evidence.length} pieces of evidence, ${brief.images?.length ?? 0} images)`);
+  const picked = await prepareImages(brief.images ?? [], github);
+  fetchedImages = picked.images;
   // Longer than usual only when the post follows Keith's own list of points
   const maxWords = wordLimit(brief.chosen);
   const written = await draft(brief, roughDraft, topic, maxWords);
@@ -502,6 +556,7 @@ async function generate() {
   const post = written.post;
   await stage('saving', 'Saving');
   if (covered.image) await putObject(`posts/${job.postId}/${COVER_FILE}`, covered.image, 'image/webp');
+  const imageNotes = [...picked.notes, ...(await saveImages(post.body))];
   const fields = {
     title: post.title,
     slug: snap.slugTouched && snap.slug ? snap.slug : post.slug,
@@ -518,7 +573,7 @@ async function generate() {
     ...(covered.image ? { cover: COVER_FILE, coverAlt: post.cover_alt } : {}),
   };
   const { version, beforeId } = await save(fields, { before: 'Before generating', after: `Generated by ${model}`, kind: 'generated' });
-  const writingNotes = [...written.notes, ...(covered.note ? [covered.note] : [])];
+  const writingNotes = [...written.notes, ...imageNotes, ...(covered.note ? [covered.note] : [])];
   await writeNotes({ brief, outcome: 'draft', notesForKeith: post.notes_for_keith, problems: written.problems, attempts: written.attempts, writingNotes });
   result('draft', { title: post.title, slug: fields.slug, attempts: written.attempts, brief_file: briefFile({ ...post, slug: fields.slug }, 'draft', written.problems) });
   return { status: 'done', stage: 'done', outcome: 'draft', version, beforeId, problems: written.problems };
@@ -557,6 +612,11 @@ async function revise() {
     left_out: leftOut.map((question) => question.text),
     new_notes: choice.notes ?? [],
   };
+  // Without a research stage, a revision searches Keith's repositories only when he asks for images
+  const imageFeedback = [...feedback.requests, ...feedback.line_comments.map((item) => item.comment), ...feedback.answers.map((item) => item.answer), ...feedback.new_notes];
+  const searchNotes = asksForImages(imageFeedback)
+    ? await findImages({ title: snap.title, body: snap.body, feedback, notes: snap.notes, taken: new Set(files.map((file) => file.name)) })
+    : [];
   const { forPost, reasons } = await earlierBrief();
   const merged = (post) => ({ ...base, title: post.title, description: post.description, category: post.category, tags: post.tags, share: post.share, body: post.body });
   const written = await writeUntilClean({
@@ -567,7 +627,19 @@ async function revise() {
       input: [
         {
           role: 'user',
-          content: prompts.revisionInput({ today, catalogue, categories, projects, samples, notes: snap.notes, brief: forPost, current: original, feedback, openQuestions: stillOpen.map((question) => question.text) }),
+          content: prompts.revisionInput({
+            today,
+            catalogue,
+            categories,
+            projects,
+            samples,
+            notes: snap.notes,
+            images: fetchedImages,
+            brief: forPost,
+            current: original,
+            feedback,
+            openQuestions: stillOpen.map((question) => question.text),
+          }),
         },
       ],
       text: { format: prompts.postFormat(categoryIds, { revision: true }) },
@@ -590,6 +662,7 @@ async function revise() {
   }
   const post = written.post;
   await stage('saving', 'Saving');
+  const imageNotes = [...searchNotes, ...(await saveImages(post.body))];
   const count = (await getItem({ pk: 'POST', sk: job.postId })).revisions ?? 0;
   // Questions that stayed open keep their ids; any the revision settled drop out
   const settled = new Set([...answeredQuestions, ...leftOut].map((question) => question.text));
@@ -612,7 +685,15 @@ async function revise() {
   const saved = lessons.length
     ? await editPrivate(LESSONS_FILE, `Saved style lessons from the revision of "${post.title}"`, (text) => reviseLessons(text, today.iso, post.title, lessons))
     : { error: null };
-  await writeNotes({ outcome: 'revised', changes: post.changes, lessons, writingNotes: saved.error ? [saved.error] : [], notesForKeith: post.notes_for_keith, problems: written.problems, attempts: written.attempts });
+  await writeNotes({
+    outcome: 'revised',
+    changes: post.changes,
+    lessons,
+    writingNotes: [...imageNotes, ...(saved.error ? [saved.error] : [])],
+    notesForKeith: post.notes_for_keith,
+    problems: written.problems,
+    attempts: written.attempts,
+  });
   result('revised', { title: post.title, lessons: lessons.length, attempts: written.attempts });
   return { status: 'done', stage: 'done', outcome: 'revised', version, beforeId, changes: post.changes, lessons, problems: written.problems };
 }

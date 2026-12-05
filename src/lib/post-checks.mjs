@@ -15,6 +15,9 @@ const ALLOWED_TAGS = new Set(['kbd', 'mark']);
 // may have (18 arguments with an analogy each needed about 3,000 words, 21 November 2026)
 export const MAX_WORDS = 2500;
 export const MAX_WORDS_KEITHS_STRUCTURE = 6000;
+// The alt text the editor puts on an image it inserts, selected for Keith to type over. Left as
+// it is, it went live on eight images (DigiMem and Backtrack, 5 December 2026).
+export const IMAGE_ALT_PLACEHOLDER = 'Describe the image';
 
 const DASHES = /[\u2013\u2014]/;
 const SPACED_HYPHEN = /\S - (?=\S)/g;
@@ -178,9 +181,12 @@ export function postProblems(post, site, { story = false, requireShare = true, n
 
   for (const row of prose) {
     // Only images added to the post exist; a first draft has none
-    for (const [, image] of row.text.matchAll(/!\[[^\]]*\]\(([^)\s]+)/g)) {
+    for (const [, alt, image] of row.text.matchAll(/!\[([^\]]*)\]\(([^)\s]+)/g)) {
       if (!image.startsWith('./') || !site.imageExists(image)) {
         add(`The image ${image} isn't in the post folder.${notesField ? ` Describe image ideas in ${notesField} instead.` : ''}`, [row.line]);
+      }
+      if (!alt.trim() || alt.trim() === IMAGE_ALT_PLACEHOLDER) {
+        add(`The image ${image} needs alt text: describe what it shows for someone who can't see it.`, [row.line]);
       }
     }
   }
