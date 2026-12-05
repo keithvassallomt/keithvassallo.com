@@ -47,7 +47,7 @@ To find our original:
 2. Press <kbd>Up</kbd> to step to an older backup, or <kbd>Down</kbd> to come forwards again. We can also jump using the timeline.
 3. Find and select `holiday.jpg` in the earlier backup.
 
-![Describe the image](./rewind-qn9w.webp)
+![Rewind on the Spain 2026 folder: today's copy in front, earlier backups receding behind it, Parasols at sunset.jpg selected and a Restore button below](./rewind-qn9w.webp)
 
 
 That's the copy we want. Choosing **Restore** brings it back, with a choice about what happens to today's edit, which we'll get to next.
@@ -60,7 +60,7 @@ Of course, we might still think the orange sea has potential. Backtrack doesn't 
 
 If we're undecided, **Compare with Today** in the main Backtrack window shows the older photo beside the current one. Both versions are in front of us, so we can decide whether we want the original without relying on our apparently questionable judgement from earlier.
 
-![Describe the image](./compare-picture-gtr9.webp)
+![Compare with Today on Parasols at sunset.jpg: the backup from 17 October beside today's version, with buttons to keep the current version or restore the older one](./compare-picture-gtr9.webp)
 
 
 When we restore a file that already exists, Backtrack shows both modification dates and which copy is newer. We can replace today's file, cancel, or choose **Keep Both**.
@@ -82,7 +82,7 @@ Let's change our mistake. This time we've deleted `holiday.jpg`, emptied the Tra
 
 Press <kbd>Ctrl</kbd> + <kbd>F</kbd> in Backtrack and search for `holiday`. Search looks through file names across the backups, including files no longer on the computer. **Restore Latest Version** returns the newest backed-up copy to its original folder.
 
-![Describe the image](./search-deleted-eusx.webp)
+![A search for boarding finding Boarding pass AGP-BRS.pdf, marked no longer on your disk, with View in Timeline and Restore Latest Version buttons](./search-deleted-eusx.webp)
 
 
 If that's the edited version and we want the original, **View in Timeline** takes us to its saved history so we can look further back. The earlier backup is what makes recovery possible after emptying the Trash.
@@ -97,7 +97,7 @@ Once set up, Backtrack backs up every hour by default whilst you're logged in, e
 
 The default selection covers Documents, Pictures, Music, Downloads and Desktop, along with app settings and SSH and GPG keys. You can choose different folders instead. Backtrack looks after your files; Timeshift or Snapper can sit alongside it to handle installed programs, system settings and broken updates.
 
-![Describe the image](./preferences-backup-ylb0.webp)
+![Backtrack's Backup preferences: hourly backups, waiting up to 3 hours for mains power, the home folder chosen to back up, and the exclusions list](./preferences-backup-ylb0.webp)
 
 
 Now suppose the backup drive is unplugged when we edit our photo. Backtrack keeps changes locally and sends them on when the drive returns. That local storage has a size limit, and it is still on the laptop: if the laptop dies before those copies reach the separate drive, they go with it. Reconnecting the drive is still necessary.
@@ -112,7 +112,7 @@ Underneath the browsing and restoring, BorgBackup does the backup work. I wanted
 
 New backups set up in Backtrack are encrypted on your computer before they leave it. Each backup stores changed data rather than another complete copy of everything. If Backtrack disappeared tomorrow, Borg could still read those backups.
 
-![Describe the image](./wizard-key-saved-kcg9.webp)
+![The last step of Backtrack's setup: a strong passphrase, a warning that backups can't be read without it or the recovery key, and a message that the recovery key was saved](./wizard-key-saved-kcg9.webp)
 
 
 You can keep them on a USB drive, a shared folder on another computer, or a server using SSH, a secure way to connect to that server.
