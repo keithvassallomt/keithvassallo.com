@@ -63,9 +63,6 @@ DigiMem doesn't upload your photo collection. Both copies must already be there;
 
 ## Getting Alex across
 
-![DigiMem's Home screen during a sync: a progress bar checking digiKam photos, a note that 9 photos have face boxes that look wrong, both libraries connected, and recent activity](./home-syncing-lhh0.webp)
-
-
 We have Alex named in digiKam. Now we want that name against the corresponding face in Memories, without going through the whole identification exercise again.
 
 DigiMem does three things:
@@ -104,10 +101,9 @@ In the last row, both libraries have changed independently. With the default `As
 
 ## Applying changes without a ceremony
 
-Our Alex Taylor rename first shows up in a preview as a change to digiKam. To see what a run would do without applying it, choose `Home > Sync now > Preview only (don't apply)`. When you run a sync that asks for approval, the [sync details screen](https://github.com/keithvassallomt/digikam-memories-sync/blob/main/docs/images/sync-details.png) is where you check the proposed changes before pressing `Apply`.
+Our Alex Taylor rename first shows up in a preview as a change to digiKam. To see what a run would do without applying it, choose `Home > Sync now > Preview only (don't apply)`. When you run a sync that asks for approval, the sync details screen is where you check the proposed changes before pressing `Apply`.
 
-![DigiMem asking which of two face boxes is wrong, on a family photo where the baby is tagged twice as Theo Mercer, with a Remove button for each box](./review-face-boxes-2cgi.webp)
-
+![The details of one sync while DigiMem applies its changes: how many photos it checked, the changes for Memories and for digiKam, what the sync found, and a progress bar](./sync-details-xb9p.webp)
 
 Now, having to conduct a synchronisation ceremony after every photo-organising session would rather defeat the point. Automatic sync is off to start with. Switch it on and DigiMem waits for a quiet spell instead of running a sync after every edit. It also does a full check once a day. Automatic sync applies changes by default, but you can turn that part off if you'd rather approve them yourself.
 
@@ -118,7 +114,11 @@ Writing Alex Taylor back into digiKam means changing its database. Here's what D
 - It checks the photo and face again before making the change, in case something has changed since the preview.
 - It keeps track of what it planned and what it's already done, so an interrupted sync can pick up where it left off.
 
-The interface opens in a browser, but closing the tab doesn't stop the sync. The [guide's screenshot of the Home screen during a sync](https://github.com/keithvassallomt/digikam-memories-sync/blob/main/docs/images/home-syncing.png) shows where to see progress. Use `Pause` if you want DigiMem to stop syncing.
+![DigiMem asking which of two face boxes is wrong, on a family photo where the baby is tagged twice as Theo Mercer, with a Remove button for each box](./review-face-boxes-2cgi.webp)
+
+The interface opens in a browser, but closing the tab doesn't stop the sync. The Home screen, below, shows where to see progress. Use `Pause` if you want DigiMem to stop syncing.
+
+![DigiMem's Home screen during a sync: a progress bar checking digiKam photos, a note that 9 photos have face boxes that look wrong, both libraries connected, and recent activity](./home-syncing-lhh0.webp)
 
 ## Sending keyword tags too
 
@@ -156,9 +156,6 @@ What if we take `Places/Europe/Ireland` off the photo in digiKam? DigiMem remove
 Full names longer than 64 characters are skipped and listed under `Needs attention` rather than being cut short. You can shorten them in digiKam and send them on the next full sync.
 
 ## Getting started
-
-![The details of one sync while DigiMem applies its changes: how many photos it checked, the changes for Memories and for digiKam, what the sync found, and a progress bar](./sync-details-xb9p.webp)
-
 
 If you organise your photos in digiKam and browse or share them in Memories, DigiMem is worth setting up. I'd rather check one preview than sit down to label the same photographs again.
 
