@@ -1,15 +1,19 @@
 #!/usr/bin/env node
 //
-// Runs one of the blog admin's AI jobs (docs/blog-admin-plan.md, stage 5), with the OpenAI
-// API and Keith's private material:
+// Runs one of the blog admin's AI jobs (docs/blog-admin-plan.md, stage 5), with Keith's
+// private material. The writer is the model Keith chose in the admin, from OpenAI or
+// Anthropic; the other stages run on models that suit them (stageModels in
+// scripts/blog-draft/llm.mjs).
 //
-//   generate   researches and writes a post, then draws its cover. What it starts from is the
-//              post's notes for the AI and its body: neither (it picks a topic), notes (Keith's
-//              topic, often the idea the API took from the top of his queue), a body (Keith's
-//              rough draft, which it keeps and builds on) or both. When his notes don't say
-//              what he thinks, the research can stop and ask him for his angle instead of
-//              writing; his answers then start a second run that reuses its research. The draft
-//              can leave gaps for his own words, and questions for him beside it.
+//   generate   writes a post, then draws its cover (the stages are in
+//              scripts/blog-draft/pipeline.mjs). What it starts from is the post's notes for
+//              the AI and its body: neither (the ideas desk pitches eight posts and the best
+//              that fits the blog's mix gets written), notes (Keith's topic, often the idea
+//              the API took from the top of his queue), a body (Keith's rough draft, which it
+//              keeps and builds on) or both. When his notes don't say what he thinks, the
+//              research can stop and ask him for his angle instead of writing; his answers
+//              then start a second run that reuses its research. The draft can leave gaps for
+//              his own words, and questions for him beside it.
 //   revise     rewrites the post from Keith's notes on passages, an overall request, his answers
 //              to the draft's questions and whatever he changed in its notes for the AI since
 //              the last run read them
@@ -23,7 +27,7 @@
 // saved to the private repository through GitHub's API as the job runs, so an edit made in the
 // admin meanwhile can't clash with them.
 //
-// Usage: TABLE=... BUCKET=... JOB=<id> OPENAI_API_KEY=... GITHUB_TOKEN=... \
+// Usage: TABLE=... BUCKET=... JOB=<id> OPENAI_API_KEY=... ANTHROPIC_API_KEY=... GITHUB_TOKEN=... \
 //   node scripts/blog-admin/ai-job.mjs --private ../private --out /tmp/ai-job
 //   node scripts/blog-admin/ai-job.mjs --failed | --cancelled     after a crash or a cancel
 
@@ -33,7 +37,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { postFile as postText } from '../../src/lib/post-file.mjs';
-import { findGaps } from '../../src/lib/post-checks.mjs';
+import { MAX_WORDS, findGaps } from '../../src/lib/post-checks.mjs';
 import { LESSONS_FILE, editRepoFile, reviseLessons } from '../../src/lib/private-notes.mjs';
 import { JOB, failJob, finishJob, getItem, getJson, now, postFiles, putItem, putObject, reportStage, update } from './store.mjs';
 
@@ -52,25 +56,25 @@ if (!job) throw new Error(`There is no job ${JOB}`);
 
 // The model choices travel with the job; the pipeline's modules read them when imported
 const choice = job.params ?? {};
-if (choice.model) process.env.OPENAI_MODEL = choice.model;
-if (choice.effort) process.env.OPENAI_REASONING_EFFORT = choice.effort;
+if (choice.model) process.env.BLOG_MODEL = choice.model;
+if (choice.effort) process.env.BLOG_EFFORT = choice.effort;
 if (choice.imageModel) process.env.OPENAI_IMAGE_MODEL = choice.imageModel;
 
-const { buildSite, checkPost, checkSlug, shingles, wordLimit } = await import('../blog-draft/checks.mjs');
+const { buildSite, checkSlug } = await import('../blog-draft/checks.mjs');
 const { bullets, loadPrivate, loadSite, model, postFile, reasoning, requireEnv, runSummary } = await import('../blog-draft/context.mjs');
 const { COVER_FILE, generateCover } = await import('../blog-draft/cover.mjs');
 const { createGitHubTools } = await import('../blog-draft/github.mjs');
 const { asksForImages, imagesUsed, prepareImages } = await import('../blog-draft/images.mjs');
-const { outputText, respond, trace, usage } = await import('../blog-draft/openai.mjs');
+const { createChat, providerOf, stageModels, untilSubmitted } = await import('../blog-draft/llm.mjs');
+const { createPipeline, revisionLimit } = await import('../blog-draft/pipeline.mjs');
 const prompts = await import('../blog-draft/prompts.mjs');
-const { writeUntilClean } = await import('../blog-draft/writer.mjs');
+const { modelsUsed, trace, usage } = await import('../blog-draft/tally.mjs');
 
-requireEnv('OPENAI_API_KEY', 'GITHUB_TOKEN');
+// The cover is always drawn by OpenAI's image model, whichever model writes
+requireEnv('GITHUB_TOKEN', ...(providerOf(model) === 'openai' || job.kind === 'cover' ? ['OPENAI_API_KEY'] : []));
+// Throws if the writer is a Claude model and there is no key for it
+const models = stageModels(model);
 
-const MAX_TOOL_CALLS = 40;
-// A run that carries on after Keith answered already has most of its research
-const RESUMED_TOOL_CALLS = 20;
-const MAX_ROUNDS = 30;
 const PRIVATE_REPO = process.env.GITHUB_REPOSITORY ?? 'keithvassallomt/blog-private';
 const EDITABLE = ['title', 'slug', 'slugTouched', 'description', 'category', 'tags', 'cover', 'coverAlt', 'share', 'notes', 'body', 'questions'];
 
@@ -85,9 +89,7 @@ const { today, siteGuide, projects, categories, categoryIds, catalogue, site } =
 const taken = new Set(choice.takenSlugs ?? []);
 site.slugTaken = (slug) => taken.has(slug);
 
-const privateShingles = shingles([...instructions, ...samples].map((doc) => doc.text));
 const github = createGitHubTools(excluded);
-const publicTexts = [siteGuide, projects];
 
 let current = await getItem({ pk: 'POST', sk: job.postId });
 const stage = (name, label) => {
@@ -121,65 +123,32 @@ function writePost(post, { cover = false, files = [], frontmatter = {} } = {}) {
   writeFileSync(path.join(writtenDir, 'index.md'), postText(fields, { pubDate: today.iso }));
 }
 
-// ---- research --------------------------------------------------------------------------
+// ---- the stages ------------------------------------------------------------------------
 
-/**
- * Lets the model use the GitHub tools until it calls `submit`, then returns that call's
- * arguments. Past `maxToolCalls`, it has to submit. Null if it never does.
- */
-async function withTools({ instructions: system, content, tools, submit, maxToolCalls, effort = reasoning, maxOutput = 64_000, nudge }) {
-  const input = [{ role: 'user', content }];
-  let toolCalls = 0;
-  let toolChoice = 'auto';
-  for (let round = 1; round <= MAX_ROUNDS; round++) {
-    const response = await respond({ model, reasoning: effort, instructions: system, input, tools, tool_choice: toolChoice, max_output_tokens: maxOutput });
-    input.push(...response.output);
-    const calls = response.output.filter((item) => item.type === 'function_call');
-    const submitted = calls.find((call) => call.name === submit);
-    if (submitted) return JSON.parse(submitted.arguments);
-    if (!calls.length) {
-      input.push({ role: 'user', content: nudge });
-      toolChoice = { type: 'function', name: submit };
-      continue;
-    }
-    for (const call of calls) {
-      toolCalls += 1;
-      console.log(`  ${call.name} ${call.arguments}`);
-      const output = await github.run(call.name, JSON.parse(call.arguments));
-      publicTexts.push(output);
-      input.push({ type: 'function_call_output', call_id: call.call_id, output });
-    }
-    if (toolCalls >= maxToolCalls) toolChoice = { type: 'function', name: submit };
-  }
-  return null;
-}
-
-/**
- * @param {{ topic: string, roughDraft: string, mode: { requested: boolean, canAsk: boolean, resumed: boolean, aiChooses: boolean }, earlier: object | null }} run
- */
-async function research({ topic, roughDraft, mode, earlier }) {
-  const maxToolCalls = mode.resumed ? RESUMED_TOOL_CALLS : MAX_TOOL_CALLS;
-  const brief = await withTools({
-    instructions: prompts.researchInstructions({ instructions, maxToolCalls, ...mode }),
-    content: prompts.researchInput({
-      today,
-      catalogue,
-      categories,
-      drafts: choice.drafts ?? [],
-      briefs: briefs.slice(-12).reverse(),
-      notes,
-      topic,
-      roughDraft,
-      earlier,
-    }),
-    tools: [...github.definitions, prompts.briefTool(categoryIds, prompts.researchDecisions(mode)), { type: 'web_search' }],
-    submit: 'submit_brief',
-    maxToolCalls,
-    nudge: 'Call submit_brief now with your decision.',
-  });
-  if (!brief) throw new Error(`The research stage did not submit a brief within ${MAX_ROUNDS} rounds`);
-  return brief;
-}
+const pipeline = createPipeline({
+  models,
+  effort: reasoning.effort,
+  instructions,
+  samples,
+  notes,
+  briefs,
+  today,
+  siteGuide,
+  projects,
+  categories,
+  categoryIds,
+  catalogue,
+  site,
+  siteDir,
+  drafts: choice.drafts ?? [],
+  github,
+  stage: (name) => reportStage(job, name),
+  savePost: (post) => writePost(post),
+  discardPost: removePost,
+  useImages(images) {
+    fetchedImages = images;
+  },
+});
 
 const IMAGE_SEARCH_TOOL_CALLS = 12;
 
@@ -192,15 +161,17 @@ async function findImages({ title, body, feedback, notes: postNotes, taken }) {
   trace.stage = 'Images';
   console.log('Finding images, since the feedback asks for them');
   try {
-    const found = await withTools({
-      instructions: prompts.imageSearchInstructions({ maxToolCalls: IMAGE_SEARCH_TOOL_CALLS }),
+    const found = await untilSubmitted({
+      chat: createChat({
+        model: models.research,
+        effort: 'low',
+        system: prompts.imageSearchInstructions({ maxToolCalls: IMAGE_SEARCH_TOOL_CALLS }),
+        tools: [...github.definitions, prompts.imagesTool()],
+      }),
       content: prompts.imageSearchInput({ title, body, feedback, notes: postNotes }),
-      tools: [...github.definitions, prompts.imagesTool()],
       submit: 'submit_images',
+      run: pipeline.runTool,
       maxToolCalls: IMAGE_SEARCH_TOOL_CALLS,
-      effort: { effort: 'low' },
-      maxOutput: 16_000,
-      nudge: 'Call submit_images now.',
     });
     if (!found) return ['The image search never finished, so no images were added.'];
     const prepared = await prepareImages(found.images, github, taken);
@@ -224,58 +195,7 @@ async function saveImages(body) {
   ];
 }
 
-// ---- writing ---------------------------------------------------------------------------
-
-const clean = (result) => !result.problems.length && !result.leaks.length;
-const postPublicText = (post) =>
-  [post.title, post.description, post.cover_alt, ...Object.values(post.share), post.body, ...(post.notes_for_keith ?? []), ...(post.questions_for_keith ?? [])].join('\n');
-
-/**
- * Writes the post in two passes: a facts-first draft from the brief, then an edit that turns
- * it into a story without changing the facts. Each pass must pass every check and the build;
- * if the edit can't, the facts-first draft stands.
- */
-async function draft(brief, roughDraft, notes, maxWords) {
-  // The shortlist and the reasons for choosing stay out of the writing stages: they only need
-  // the topic, the evidence and Keith's own words, which the brief alone would paraphrase
-  const { chosen, evidence, questions_for_keith } = brief;
-  const context = { today, catalogue, categories, brief: { chosen, evidence, questions_for_keith }, projects, samples, roughDraft, notes, images: fetchedImages };
-  const pass = (content, { story = false } = {}) =>
-    writeUntilClean({
-      request: {
-        model,
-        reasoning,
-        instructions: prompts.draftingInstructions({ instructions, siteGuide }),
-        input: [{ role: 'user', content }],
-        text: { format: prompts.postFormat(categoryIds) },
-        max_output_tokens: 64_000,
-      },
-      check: (post) => checkPost(post, site, { story, maxWords }),
-      publicText: postPublicText,
-      privateShingles,
-      // Keith's own rough draft and notes can be repeated, of course
-      publicShingles: shingles([...publicTexts, roughDraft, notes]),
-      save: (post) => writePost(post),
-      discard: removePost,
-      siteDir,
-    });
-  await stage('drafting', 'Facts-first draft');
-  const facts = await pass(prompts.draftingInput(context));
-  if (!clean(facts)) {
-    // Keep a draft that only fails style or build checks, for Keith to fix by hand
-    if (!facts.leaks.length && !checkSlug(facts.post.slug, site)) writePost(facts.post);
-    return { ...facts, notes: [] };
-  }
-  await stage('editing', 'Story edit');
-  const edited = await pass(prompts.editInput({ ...context, draft: facts.post }), { story: true });
-  if (clean(edited)) return { ...edited, attempts: facts.attempts + edited.attempts, notes: [] };
-  writePost(facts.post);
-  return {
-    ...facts,
-    attempts: facts.attempts + edited.attempts,
-    notes: ["The story edit couldn't pass the checks, so this is the plainer facts-first draft."],
-  };
-}
+// ---- the cover -------------------------------------------------------------------------
 
 /** The cover's bytes, after checking the site builds with it, or a note saying why there is none. */
 async function addCover(post) {
@@ -324,35 +244,42 @@ async function save(fields, { before, after, kind }) {
   return { version, beforeId };
 }
 
-/** Prices the run from models.dev, plus web searches and images at the rates in Settings. */
+/** Prices the run from models.dev, each request at its own model's rates, plus web searches and images at the rates in Settings. */
 async function cost() {
   const rates = (await getItem({ pk: 'SETTING', sk: 'ai' }))?.value ?? {};
-  let prices = null;
+  let catalogue = null;
   try {
-    const catalogue = await (await fetch('https://models.dev/api.json')).json();
-    prices = catalogue.openai?.models?.[model]?.cost ?? null;
+    catalogue = await (await fetch('https://models.dev/api.json')).json();
   } catch {
     // Priced as unknown below
   }
-  const tokens = prices
-    ? usage.calls.reduce((sum, call) => {
-        // Some models charge more for the whole request once its context passes a size
-        const tier = (prices.tiers ?? []).filter((entry) => entry.tier?.type === 'context' && call.input > entry.tier.size).at(-1);
-        const price = tier ?? prices;
-        const cached = price.cache_read ?? price.input;
-        return sum + ((call.input - call.cached) * price.input + call.cached * cached + call.output * price.output) / 1e6;
-      }, 0)
-    : null;
+  let tokens = 0;
+  let unpriced = 0;
+  for (const call of usage.calls) {
+    const prices = catalogue?.[providerOf(call.model)]?.models?.[call.model]?.cost;
+    if (!prices) {
+      unpriced += 1;
+      continue;
+    }
+    // Some models charge more for the whole request once its context passes a size
+    const tier = (prices.tiers ?? []).filter((entry) => entry.tier?.type === 'context' && call.input > entry.tier.size).at(-1);
+    const price = tier ?? prices;
+    // Anthropic charges extra to write to its cache; OpenAI reports no cache writes
+    const written = call.cacheWrite ?? 0;
+    const fresh = call.input - call.cached - written;
+    tokens += (fresh * price.input + call.cached * (price.cache_read ?? price.input) + written * (price.cache_write ?? price.input) + call.output * price.output) / 1e6;
+  }
+  const priced = usage.calls.length > unpriced || !usage.calls.length;
   const searches = rates.webSearchRate ? (usage.webSearches * rates.webSearchRate) / 1000 : null;
   const images = rates.imageRate ? usage.images * rates.imageRate : null;
-  const known = [tokens, searches, images].filter((value) => value !== null);
+  const known = [priced ? tokens : null, searches, images].filter((value) => value !== null);
   const round = (value) => (value === null ? null : Math.round(value * 10000) / 10000);
   return {
-    tokens: round(tokens),
+    tokens: priced ? round(tokens) : null,
     searches: usage.webSearches ? round(searches) : 0,
     images: usage.images ? round(images) : 0,
     total: round(known.reduce((sum, value) => sum + value, 0)),
-    complete: tokens !== null && (!usage.webSearches || searches !== null) && (!usage.images || images !== null),
+    complete: priced && !unpriced && (!usage.webSearches || searches !== null) && (!usage.images || images !== null),
   };
 }
 
@@ -362,6 +289,8 @@ async function writeNotes(extra) {
     kind: job.kind,
     at: now(),
     model,
+    // Every model the run used: the writer, and whichever did the pitching, research and checking
+    models: modelsUsed(),
     effort: reasoning.effort,
     imageModel: process.env.OPENAI_IMAGE_MODEL || 'gpt-image-2.5-flare',
     summaries: trace.summaries,
@@ -374,16 +303,23 @@ async function writeNotes(extra) {
   return notesFile;
 }
 
-/** The private record for briefs/ in blog-private, which later research reads to keep the mix. */
-function briefMarkdown(brief, outcome, post, problems) {
+/**
+ * The private record for briefs/ in blog-private. Later runs read it: the pitches, so the
+ * ideas desk doesn't make them again, and "From commits", so the blog keeps its mix
+ * (pitchHistory and earlierPitches in scripts/blog-draft/pipeline.mjs).
+ */
+function briefMarkdown(brief, outcome, post, problems, run = {}) {
   const chosen = brief.chosen;
+  const scores = (review) => prompts.REVIEW_SCORES.map((key) => `${key} ${review.scores?.[key] ?? '?'}`).join(', ');
   const lines = [
     `# ${post?.title ?? chosen?.working_title ?? 'No post this time'}`,
     '',
     `- Date: ${today.iso}`,
     `- Outcome: ${outcome}`,
     `- Source: ${choice.source ?? 'on request'}`,
-    chosen ? `- Editorial category: ${chosen.editorial_category}, site category \`${chosen.site_category}\`` : null,
+    chosen ? `- Form: ${chosen.form}, site category \`${chosen.site_category}\`` : null,
+    // Only a post the ideas desk pitched says where it came from
+    chosen && typeof chosen.from_commits === 'boolean' ? `- From commits: ${chosen.from_commits ? `yes${chosen.repo ? ` (${chosen.repo})` : ''}` : 'no'}` : null,
     post ? `- Slug: \`${post.slug}\`` : null,
     `- Admin post: ${job.postId}`,
     `- Run: ${runSummary()}`,
@@ -392,19 +328,19 @@ function briefMarkdown(brief, outcome, post, problems) {
     '',
     brief.reason,
     '',
-    '## Shortlist',
-    '',
-    ...brief.shortlist.flatMap((item, index) => [
-      `### ${index + 1}. ${item.title} (${item.editorial_category}, ${item.score})`,
-      '',
-      `- Question: ${item.central_question}`,
-      `- Why Keith: ${item.why_keith}`,
-      `- Evidence: ${item.evidence_available}`,
-      `- Needs: ${item.needs_verification}`,
-      `- Timing: ${item.timing}`,
-      '',
-    ]),
   ];
+  if (brief.pitches?.length) {
+    lines.push(
+      '## Pitches',
+      '',
+      ...brief.pitches.flatMap((pitch, index) => [
+        `${index + 1}. ${pitch.title} (${pitch.form}, ${pitch.from_commits ? 'from commits' : 'from the web'})${pitch.picked ? ' [written]' : ''}`,
+        `   - Take: ${pitch.take}`,
+        `   - Source: ${pitch.source}`,
+      ]),
+      '',
+    );
+  }
   if (brief.ask) {
     lines.push(
       '## Asked Keith',
@@ -425,33 +361,36 @@ function briefMarkdown(brief, outcome, post, problems) {
     lines.push(
       '## Brief',
       '',
-      `- Purpose: ${chosen.purpose}`,
-      `- Audience: ${chosen.audience}`,
       `- Form: ${chosen.form}`,
-      `- Thesis: ${chosen.thesis}`,
-      `- Running example: ${chosen.running_example}`,
-      `- Keith's structure: ${chosen.keiths_structure ? `yes, up to ${wordLimit(chosen)} words` : 'no'}`,
-      `- Limitations: ${chosen.limitations}`,
-      '',
-      'Structure:',
-      '',
-      bullets(chosen.structure),
-      '',
-      'Editorial risks:',
-      '',
-      bullets(chosen.editorial_risks),
+      `- The take: ${chosen.thesis}`,
+      `- Keith's structure: ${chosen.keiths_structure ? `yes, up to ${prompts.wordLimit(chosen)} words` : 'no'}`,
       '',
     );
   }
   lines.push(
-    '## Evidence',
+    '## Facts',
     '',
-    bullets(brief.evidence.map((item) => `[${item.status}] ${item.claim}: ${item.source}`)),
+    bullets((brief.evidence ?? []).map((item) => `${item.claim}: ${item.source}`)),
     '',
     ...(brief.images?.length ? ['## Images', '', bullets(brief.images.map((image) => `${image.repo}/${image.path} (${image.section}): ${image.shows}`)), ''] : []),
+    ...(run.reviews?.length
+      ? ['## Bus test', '', bullets(run.reviews.map((review, index) => `${index ? 'After the punch-up' : 'First draft'}: ${scores(review)}. ${review.one_line ?? ''}`)), '']
+      : []),
+    ...(run.facts
+      ? [
+          '## Fact check',
+          '',
+          bullets([
+            `${run.facts.claims} claims checked, ${run.facts.applied.length} corrected`,
+            ...run.facts.applied.map((fix) => `Corrected: ${fix.reason} (${fix.source})`),
+            ...run.facts.flags.map((flag) => `Flagged: ${flag}`),
+          ]),
+          '',
+        ]
+      : []),
     '## Questions for Keith',
     '',
-    bullets([...brief.questions_for_keith, ...(post?.notes_for_keith ?? [])]),
+    bullets([...(brief.questions_for_keith ?? []), ...(post?.questions_for_keith ?? []), ...(post?.notes_for_keith ?? [])]),
     '',
   );
   if (problems.length) lines.push('## Checks that still fail', '', bullets(problems), '');
@@ -515,48 +454,32 @@ async function generate() {
   const resumed = !!choice.resumeFrom;
   const aiChooses = !!choice.aiChooses;
   const mode = { requested, canAsk: requested && !resumed && !aiChooses, resumed, aiChooses };
-  // A run after Keith answered starts from the evidence the run that asked him gathered
-  const earlierBrief = resumed ? ((await getJson(`ai/${job.postId}/${choice.resumeFrom}.json`))?.brief ?? null) : null;
-  const earlier = earlierBrief
-    ? { evidence: earlierBrief.evidence, images: earlierBrief.images ?? [], angles_offered: earlierBrief.ask?.angles ?? [], best_guess: earlierBrief.chosen }
-    : null;
-  await stage('researching', 'Research');
-  console.log(`Researching (${catalogue.length} posts, ${notes.length} notes${topic ? ', with notes for this post' : ''}${roughDraft ? ', from a rough draft' : ''}${earlier ? ', after Keith answered' : ''})`);
-  const brief = await research({ topic, roughDraft, mode, earlier });
+  // A run after Keith answered starts from the facts the run that asked him gathered
+  const asked = resumed ? ((await getJson(`ai/${job.postId}/${choice.resumeFrom}.json`))?.brief ?? null) : null;
+  const earlier = asked ? { facts: asked.evidence, source_files: asked.source_files ?? [], images: asked.images ?? [], angles_offered: asked.ask?.angles ?? [], best_guess: asked.chosen } : null;
+  console.log(`Generating (${catalogue.length} posts, ${notes.length} notes${topic ? ', with notes for this post' : ''}${roughDraft ? ', from a rough draft' : ''}${earlier ? ', after Keith answered' : ''}${requested ? '' : ', from pitches'})`);
+
+  const run = await pipeline.generate({ topic, roughDraft, mode, earlier });
+  const { brief } = run;
   const briefFile = (post, outcome, problems = []) => {
     const name = `${today.iso}-${post?.slug ?? outcome}.md`;
-    writeFileSync(path.join(outDir, 'brief.md'), briefMarkdown(brief, outcome, post, problems));
+    writeFileSync(path.join(outDir, 'brief.md'), briefMarkdown(brief, outcome, post, problems, run));
     return name;
   };
 
-  if (brief.decision === 'ask' && brief.ask?.angles?.length) return askKeith(brief, topic, briefFile);
+  if (run.outcome === 'ask') return askKeith(brief, topic, briefFile);
 
-  if (brief.decision !== 'write' || !brief.chosen) {
-    await writeNotes({ brief, outcome: 'skip' });
-    result('skip', { reason: brief.reason, brief_file: briefFile(null, 'skip') });
-    return { status: 'done', stage: 'skipped', outcome: 'skip', reason: brief.reason };
+  if (run.outcome === 'failed') {
+    await writeNotes({ brief, outcome: 'failed', reason: run.reason, attempts: run.attempts });
+    result('failed', { reason: run.reason, brief_file: briefFile(null, 'failed', [run.reason]) });
+    return { status: 'failed', stage: 'drafting', error: run.reason };
   }
 
-  console.log(`Chosen: ${brief.chosen.working_title} (${brief.evidence.length} pieces of evidence, ${brief.images?.length ?? 0} images)`);
-  const picked = await prepareImages(brief.images ?? [], github);
-  fetchedImages = picked.images;
-  // Longer than usual only when the post follows Keith's own list of points
-  const maxWords = wordLimit(brief.chosen);
-  const written = await draft(brief, roughDraft, topic, maxWords);
-  if (written.leaks.length || !writtenDir) {
-    const reason = written.leaks.length
-      ? `${written.leaks.length} passages still repeated the private material after ${written.attempts} attempts, so the draft was discarded.`
-      : `The draft never had a usable slug: ${checkSlug(written.post.slug, site)}`;
-    await writeNotes({ brief, outcome: 'failed', reason, attempts: written.attempts });
-    result('failed', { reason, brief_file: briefFile(null, 'failed', [reason]) });
-    return { status: 'failed', stage: 'drafting', error: reason };
-  }
-
-  const covered = written.problems.length ? { note: null } : await addCover(written.post);
-  const post = written.post;
+  const post = run.post;
+  const covered = run.problems.length ? { note: null } : await addCover(post);
   await stage('saving', 'Saving');
   if (covered.image) await putObject(`posts/${job.postId}/${COVER_FILE}`, covered.image, 'image/webp');
-  const imageNotes = [...picked.notes, ...(await saveImages(post.body))];
+  const imageNotes = [...run.imageNotes, ...(await saveImages(post.body))];
   const fields = {
     title: post.title,
     slug: snap.slugTouched && snap.slug ? snap.slug : post.slug,
@@ -568,25 +491,55 @@ async function generate() {
     body: post.body,
     questions: newQuestions(post.questions_for_keith ?? []),
     gaps: findGaps(post.body).length,
-    // For the editor's checks and later revisions
-    maxWords,
+    // The kind of post, for later revisions. Its own word range binds the AI only: in the
+    // editor Keith may write to the site's limit, or past it where his own points need it.
+    form: run.form,
+    maxWords: Math.max(run.limit, MAX_WORDS),
     ...(covered.image ? { cover: COVER_FILE, coverAlt: post.cover_alt } : {}),
   };
   const { version, beforeId } = await save(fields, { before: 'Before generating', after: `Generated by ${model}`, kind: 'generated' });
-  const writingNotes = [...written.notes, ...imageNotes, ...(covered.note ? [covered.note] : [])];
-  await writeNotes({ brief, outcome: 'draft', notesForKeith: post.notes_for_keith, problems: written.problems, attempts: written.attempts, writingNotes });
-  result('draft', { title: post.title, slug: fields.slug, attempts: written.attempts, brief_file: briefFile({ ...post, slug: fields.slug }, 'draft', written.problems) });
-  return { status: 'done', stage: 'done', outcome: 'draft', version, beforeId, problems: written.problems };
+  const facts = run.facts;
+  const writingNotes = [
+    ...run.notes,
+    ...(run.punchedUp ? ["The first draft didn't hold the bus test's reader, so the writer punched it up once."] : []),
+    ...(facts?.applied.length ? [`The fact check corrected ${facts.applied.length} ${facts.applied.length === 1 ? 'fact' : 'facts'} in place. Check the share blurbs don't repeat the old ${facts.applied.length === 1 ? 'one' : 'ones'}.`] : []),
+    ...imageNotes,
+    ...(covered.note ? [covered.note] : []),
+  ];
+  // What only Keith can settle: the writer's notes, then what the fact check couldn't
+  const notesForKeith = [
+    ...(post.notes_for_keith ?? []),
+    ...(facts?.flags ?? []).map((flag) => `Fact check: ${flag}`),
+    ...(facts?.unplaced ?? []).map((fix) => `Fact check: "${fix.find}" should read "${fix.replace}" (${fix.reason}). It couldn't be changed automatically, so change it by hand if that's right.`),
+  ];
+  await writeNotes({
+    brief,
+    outcome: 'draft',
+    form: run.form,
+    titleAlternatives: post.title_alternatives ?? [],
+    coverIdea: post.cover_idea,
+    reviews: run.reviews,
+    punchedUp: run.punchedUp,
+    factCheck: facts,
+    notesForKeith,
+    problems: run.problems,
+    attempts: run.attempts,
+    writingNotes,
+  });
+  result('draft', { title: post.title, slug: fields.slug, attempts: run.attempts, brief_file: briefFile({ ...post, slug: fields.slug }, 'draft', run.problems) });
+  return { status: 'done', stage: 'done', outcome: 'draft', version, beforeId, problems: run.problems };
 }
 
 /** The brief of the run that generated this post, split into what may reach the model and what stays out. */
 async function earlierBrief() {
   if (!current.ai?.brief) return { forPost: '', reasons: '' };
-  const earlier = await getJson(`ai/${job.postId}/${current.ai.brief}.json`);
-  const brief = earlier?.brief ?? null;
-  if (!brief?.chosen) return { forPost: '', reasons: brief ? JSON.stringify({ reason: brief.reason, shortlist: brief.shortlist }) : '' };
-  const { chosen, evidence, questions_for_keith, reason, shortlist } = brief;
-  return { forPost: JSON.stringify({ chosen, evidence, questions_for_keith }, null, 2), reasons: JSON.stringify({ reason, shortlist }) };
+  const brief = (await getJson(`ai/${job.postId}/${current.ai.brief}.json`))?.brief ?? null;
+  if (!brief) return { forPost: '', reasons: '' };
+  // Why the topic was chosen, and what else was on the table, is never for the post
+  const reasons = JSON.stringify({ reason: brief.reason, shortlist: brief.shortlist ?? [], pitches: (brief.pitches ?? []).filter((pitch) => !pitch.picked) });
+  if (!brief.chosen) return { forPost: '', reasons };
+  const facts = (brief.evidence ?? []).map((item) => `- ${item.status && item.status !== 'verified' ? `[${item.status}] ` : ''}${item.claim} (${item.source})`);
+  return { forPost: [`The take: ${brief.chosen.thesis}`, '', 'Facts:', ...(facts.length ? facts : ['- None'])].join('\n'), reasons };
 }
 
 async function revise() {
@@ -619,43 +572,26 @@ async function revise() {
     : [];
   const { forPost, reasons } = await earlierBrief();
   const merged = (post) => ({ ...base, title: post.title, description: post.description, category: post.category, tags: post.tags, share: post.share, body: post.body });
-  const written = await writeUntilClean({
-    request: {
-      model,
-      reasoning,
-      instructions: prompts.draftingInstructions({ instructions, siteGuide }),
-      input: [
-        {
-          role: 'user',
-          content: prompts.revisionInput({
-            today,
-            catalogue,
-            categories,
-            projects,
-            samples,
-            notes: snap.notes,
-            images: fetchedImages,
-            brief: forPost,
-            current: original,
-            feedback,
-            openQuestions: stillOpen.map((question) => question.text),
-          }),
-        },
-      ],
-      text: { format: prompts.postFormat(categoryIds, { revision: true }) },
-      max_output_tokens: 64_000,
-    },
-    check: (post) => checkPost({ ...post, slug }, site, { story: true, maxWords: current.maxWords }),
-    publicText: (post) => [post.title, post.description, ...Object.values(post.share), post.body, ...post.changes, ...post.notes_for_keith, ...post.questions_for_keith].join('\n'),
-    privateShingles: shingles([...instructions, ...samples].map((doc) => doc.text).concat(reasons)),
-    // Keith's own post and notes can be repeated
-    publicShingles: shingles([siteGuide, projects, original, snap.notes, forPost, JSON.stringify(feedback)]),
+  const written = await pipeline.revise({
+    original,
+    slug,
+    notes: snap.notes,
+    feedback,
+    openQuestions: stillOpen.map((question) => question.text),
+    facts: forPost,
+    reasons,
+    form: current.form ?? null,
+    limit: revisionLimit(current),
+    images: fetchedImages,
     save: (post) => writePost(merged(post), { files, frontmatter: current.frontmatter ?? {} }),
     discard: () => writePost(base, { files, frontmatter: current.frontmatter ?? {} }),
-    siteDir,
   });
-  if (written.leaks.length) {
-    const reason = "The revision kept repeating private material word for word, so the post is unchanged. Rewording the request may help.";
+  // A reply that can't be read as a post must never replace the post
+  const unreadable = !written.post.title.trim() || !written.post.body.trim();
+  if (written.leaks.length || unreadable) {
+    const reason = unreadable
+      ? `The revision's reply couldn't be read as a post after ${written.attempts} attempts, so the post is unchanged. Running it again may be enough.`
+      : "The revision kept repeating private material word for word, so the post is unchanged. Rewording the request may help.";
     await writeNotes({ outcome: 'failed', reason, attempts: written.attempts });
     result('failed', { reason });
     return { status: 'failed', stage: 'revising', error: reason };
@@ -689,6 +625,7 @@ async function revise() {
     outcome: 'revised',
     changes: post.changes,
     lessons,
+    titleAlternatives: post.title_alternatives ?? [],
     writingNotes: [...imageNotes, ...(saved.error ? [saved.error] : [])],
     notesForKeith: post.notes_for_keith,
     problems: written.problems,
@@ -704,34 +641,13 @@ async function newCover() {
   // Keith's direction is the scene itself, word for word, so the model only writes its alt text.
   // Without one, the model picks a scene from the post.
   const direction = choice.instruction?.trim();
-  const response = await respond({
-    model,
-    reasoning: { effort: 'low' },
-    instructions: direction
-      ? 'You write alt text for blog cover illustrations. Describe the scene exactly as given, for someone who cannot see it, in one or two sentences. Include any wording it shows. Add nothing that is not in the scene. Return the scene unchanged as cover_idea.'
-      : 'You suggest cover illustrations for blog posts. Reply with one concrete scene or object that captures the post, slightly playful if it fits, with no text, logos, user interfaces, screenshots or real people, and alt text describing that illustration.',
-    input: [
-      {
-        role: 'user',
-        content: direction ? `The scene: ${direction}` : `Title: ${snap.title}\nDescription: ${snap.description}\n\nThe post:\n${snap.body.slice(0, 6000)}`,
-      },
-    ],
-    text: {
-      format: {
-        type: 'json_schema',
-        name: 'cover',
-        strict: true,
-        schema: {
-          type: 'object',
-          properties: { cover_idea: { type: 'string' }, cover_alt: { type: 'string' } },
-          required: ['cover_idea', 'cover_alt'],
-          additionalProperties: false,
-        },
-      },
-    },
-    max_output_tokens: 4000,
+  const reply = await untilSubmitted({
+    chat: createChat({ model: models.small, effort: 'low', system: prompts.coverInstructions(direction), tools: [prompts.coverTool()] }),
+    content: direction ? `The scene: ${direction}` : `Title: ${snap.title}\nDescription: ${snap.description}\n\nThe post:\n${snap.body.slice(0, 6000)}`,
+    submit: 'submit_cover',
+    mustSubmit: true,
   });
-  const reply = JSON.parse(outputText(response));
+  if (!reply) throw new Error('The cover scene was never submitted');
   const cover_idea = direction || reply.cover_idea;
   const { cover_alt } = reply;
   const image = await generateCover({

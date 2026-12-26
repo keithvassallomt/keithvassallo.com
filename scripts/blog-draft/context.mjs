@@ -5,13 +5,15 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import yaml from 'js-yaml';
 import { readBlogFrontmatter } from '../../src/lib/blog-frontmatter.mjs';
-import { usage } from './openai.mjs';
+import { modelsUsed, usage } from './tally.mjs';
 
 export const SITE_REPO = 'keithvassallomt/keithvassallo.com';
 const MAX_PRIVATE_CHARACTERS = 600_000;
 
-export const model = process.env.OPENAI_MODEL || 'gpt-6.1-sol';
-export const reasoning = { effort: process.env.OPENAI_REASONING_EFFORT || 'high' };
+// The model that writes, and how hard it thinks: Keith's choice in the admin, which the job
+// passes on. The other stages' models follow from it (stageModels in llm.mjs).
+export const model = process.env.BLOG_MODEL || process.env.OPENAI_MODEL || 'gpt-6.1-sol';
+export const reasoning = { effort: process.env.BLOG_EFFORT || process.env.OPENAI_REASONING_EFFORT || 'high' };
 
 export function requireEnv(...names) {
   for (const name of names) if (!process.env[name]) throw new Error(`${name} is not set`);
@@ -21,19 +23,23 @@ export const bullets = (items) => (items.length ? items.map((item) => `- ${item}
 
 const thousands = (n) => `${Math.round(n / 1000)}k`;
 
-/** One line on the model, requests and tokens used so far, for logs and reports. */
+/** One line on the models, requests and tokens used so far, for logs and reports. */
 export function runSummary(attempts = 0) {
   const writing = attempts ? `, ${attempts} writing attempt${attempts === 1 ? '' : 's'}` : '';
   const images = usage.images ? `, ${usage.images} image${usage.images === 1 ? '' : 's'}` : '';
+  // The writer first, then whichever models the other stages used
+  const models = [...new Set([model, ...modelsUsed()])];
   return (
-    `Model ${model} (${reasoning.effort} reasoning), ${usage.requests} requests, ${usage.webSearches} web searches${writing}${images}. ` +
+    `${models.length === 1 ? 'Model' : 'Models'} ${models.join(', ')} (the writer at ${reasoning.effort} reasoning), ${usage.requests} requests, ${usage.webSearches} web searches${writing}${images}. ` +
     `Tokens: ${thousands(usage.inputTokens)} in (${thousands(usage.cachedTokens)} cached), ${thousands(usage.outputTokens)} out.`
   );
 }
 
 /**
- * The private repository's material (see the layout in scripts/blog-admin/ai-job.mjs and the
- * private repository's README). Briefs come oldest first.
+ * The private repository's material (see the private repository's README). `instructions` is
+ * the editorial brief, Keith's personality and the lessons from his reviews. `samples` is his
+ * own writing, for the voice: the small pack in voice/ where there is one, otherwise everything
+ * in samples/. Briefs come oldest first.
  */
 export function loadPrivate(privateDir) {
   const read = (folder) => {
@@ -45,7 +51,8 @@ export function loadPrivate(privateDir) {
       .map((name) => ({ name, text: readFileSync(path.join(dir, name), 'utf8') }));
   };
   const instructions = read('instructions');
-  const samples = read('samples');
+  const voice = read('voice');
+  const samples = voice.length ? voice : read('samples');
   const notes = read('notes');
   if (!instructions.length) throw new Error(`No instructions found in ${privateDir}/instructions`);
 

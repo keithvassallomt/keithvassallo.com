@@ -1,37 +1,41 @@
 // The write, check, build and repair loop the blog admin's AI jobs share (scripts/blog-admin/ai-job.mjs).
 
 import { buildSite, findLeaks } from './checks.mjs';
-import { outputText, respond } from './openai.mjs';
+import { readReply } from './post-format.mjs';
 import { repairRequest } from './prompts.mjs';
 
 export const ATTEMPTS = 3;
 
 /**
- * Asks for a post until it passes the checks, the private-material check and a draft build,
- * feeding each failure back to the model. `save` puts a post on disk and `discard` undoes
- * that. Returns the last attempt; if it still fails, it has been discarded.
+ * Asks the writer for a post until it passes the checks, the private-material check and a
+ * draft build, telling it what failed each time. `chat` is the writer's conversation
+ * (createChat in llm.mjs), so a later request in the same chat, such as a punch-up, still
+ * knows the brief. `save` puts a post on disk and `discard` undoes that. `build` is false for
+ * a dry run that has no site to build. Returns the last attempt; if it still fails, it has
+ * been discarded.
  */
-export async function writeUntilClean({ request, check, publicText, privateShingles, publicShingles, save, discard, siteDir }) {
-  const input = [...request.input];
+export async function writeUntilClean({ chat, content, revision = false, check, publicText, privateShingles, publicShingles, save, discard, siteDir, build = true }) {
+  let ask = content;
   for (let attempt = 1; ; attempt++) {
     console.log(`Writing, attempt ${attempt}`);
-    const response = await respond({ ...request, input });
-    input.push(...response.output);
+    const reply = await chat.send(ask);
     discard();
-    const post = JSON.parse(outputText(response));
+    const { post, problems: unread } = readReply(reply.text, { revision });
 
-    let problems = check(post);
+    // A reply that can't be read as a post has nothing worth checking yet
+    let problems = unread.length ? unread : check(post);
     const leaks = findLeaks(publicText(post), privateShingles, publicShingles);
     if (!problems.length && !leaks.length) {
       save(post);
-      const buildFailure = buildSite(siteDir);
+      const buildFailure = build ? buildSite(siteDir) : null;
       if (!buildFailure) return { post, problems, leaks, attempts: attempt };
       problems = [buildFailure];
       discard();
     }
     const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
     console.log(`  ${plural(problems.length, 'problem')}, ${plural(leaks.length, 'passage')} matching private material`);
+    for (const problem of problems) console.log(`    ${problem.split('\n')[0]}`);
     if (attempt === ATTEMPTS) return { post, problems, leaks, attempts: attempt };
-    input.push({ role: 'user', content: repairRequest(problems, leaks) });
+    ask = repairRequest(problems, leaks);
   }
 }

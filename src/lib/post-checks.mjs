@@ -15,6 +15,7 @@ const ALLOWED_TAGS = new Set(['kbd', 'mark']);
 // may have (18 arguments with an analogy each needed about 3,000 words, 21 November 2026)
 export const MAX_WORDS = 2500;
 export const MAX_WORDS_KEITHS_STRUCTURE = 6000;
+const MIN_WORDS = 500;
 // The alt text the editor puts on an image it inserts, selected for Keith to type over. Left as
 // it is, it went live on eight images (DigiMem and Backtrack, 5 December 2026).
 export const IMAGE_ALT_PLACEHOLDER = 'Describe the image';
@@ -134,17 +135,19 @@ export function slugFormatProblem(slug) {
 /**
  * @param {{ slug: string, title: string, description: string, category: string, tags: string[], share: object, body: string }} post
  * @param {{ categoryIds: Set<string>, publishedSlugs: Set<string>, projectIds: Set<string>, imageExists: (path: string) => boolean }} site
- * @param {{ story?: boolean, requireShare?: boolean, notesField?: string | null, maxGaps?: number | null, maxWords?: number }} options
- *   `story` adds the checks for the finished voice, which a facts-first draft doesn't have to
- *   meet yet. `requireShare` asks for a blurb for every network, which the AI must write but a
+ * @param {{ story?: boolean, requireShare?: boolean, notesField?: string | null, maxGaps?: number | null, maxWords?: number, minWords?: number, wordAim?: string | null }} options
+ *   `story` adds the check that the post talks to its reader, which the AI's writing must
+ *   pass. `requireShare` asks for a blurb for every network, which the AI must write but a
  *   hand-written post can leave to the description. `notesField` names where a model should
  *   put notes and image ideas instead. `maxGaps` limits the gaps a model may leave for Keith;
  *   the editor lists gaps on their own (findGaps) rather than as problems. `maxWords` is the
  *   longest the body may be: MAX_WORDS, or more for a post that follows Keith's own list of
- *   points (the post's `maxWords`, set by the AI job from its brief).
+ *   points (the post's `maxWords`, set by the AI job from its brief). The AI job also passes
+ *   the range for the kind of post it is writing: `minWords`, and `wordAim`, the sentence
+ *   that tells the writer what to aim for.
  * @returns {{ message: string, lines?: number[] }[]} problems in the body carry its line numbers
  */
-export function postProblems(post, site, { story = false, requireShare = true, notesField = null, maxGaps = null, maxWords = MAX_WORDS } = {}) {
+export function postProblems(post, site, { story = false, requireShare = true, notesField = null, maxGaps = null, maxWords = MAX_WORDS, minWords = MIN_WORDS, wordAim = null } = {}) {
   const { slug, title, description, tags, share = {}, body } = post;
   const problems = [];
   const add = (message, lines) => problems.push(lines?.length ? { message, lines } : { message });
@@ -235,8 +238,8 @@ export function postProblems(post, site, { story = false, requireShare = true, n
 
   const words = body.split(/\s+/).filter(Boolean).length;
   const limit = maxWords || MAX_WORDS;
-  if (words < 500 || words > limit) {
-    const aim = words > limit && limit > MAX_WORDS ? `Keep it to ${limit.toLocaleString('en-GB')} at most.` : 'Aim for 800 to 1,800.';
+  if (words < minWords || words > limit) {
+    const aim = wordAim ?? (words > limit && limit > MAX_WORDS ? `Keep it to ${limit.toLocaleString('en-GB')} at most.` : 'Aim for 800 to 1,800.');
     add(`The body is ${words} words. ${aim}`);
   }
 

@@ -7,16 +7,8 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
-import { MAX_WORDS, MAX_WORDS_KEITHS_STRUCTURE, postProblems, slugFormatProblem } from '../../src/lib/post-checks.mjs';
-
-/**
- * The longest the body of a post written from this brief may be. Only a post that follows
- * Keith's own structure may run past the usual limit, to the length the brief says his points need.
- */
-export function wordLimit(chosen) {
-  if (!chosen?.keiths_structure) return MAX_WORDS;
-  return Math.min(Math.max(chosen.max_words || MAX_WORDS, MAX_WORDS), MAX_WORDS_KEITHS_STRUCTURE);
-}
+import { MAX_WORDS, postProblems, slugFormatProblem } from '../../src/lib/post-checks.mjs';
+import { FORMS } from './prompts.mjs';
 
 /** A problem with the slug, or null when it is valid and free. */
 export function checkSlug(slug, site) {
@@ -30,18 +22,51 @@ export function checkSlug(slug, site) {
 }
 
 /**
- * @param {object} post the model's structured output
- * @param {{ siteDir: string, publishedSlugs: Set<string>, projectIds: Set<string>, categoryIds: Set<string>, slugTaken: (slug: string) => boolean, ownSlug: string | null }} site
- * @param {{ story?: boolean, maxWords?: number }} options `story` adds the checks for the
- *   finished voice, which a facts-first draft doesn't have to meet yet. `maxWords` is the
- *   post's word limit (wordLimit), when it has its own.
+ * @param {object} post the writer's post, as post-format.mjs read it
+ * @param {{ siteDir: string, publishedSlugs: Set<string>, projectIds: Set<string>, categoryIds: Set<string>, slugTaken: (slug: string) => boolean, ownSlug: string | null, hasImage?: (image: string) => boolean }} site
+ *   `hasImage` says which images exist when the post isn't in the site's folders (a dry run).
+ * @param {{ maxWords?: number, minWords?: number, wordAim?: string | null }} options the
+ *   post's word range, when it has its own (formRules), and how to tell the writer about it.
  * @returns {string[]} problems, empty when the post passes
  */
-export function checkPost(post, site, { story = false, maxWords = MAX_WORDS } = {}) {
+export function checkPost(post, site, { maxWords = MAX_WORDS, minWords, wordAim = null } = {}) {
   const { slug } = post;
-  const imageExists = (image) => existsSync(path.join(site.siteDir, 'src/content/blog', slug, image));
-  const problems = postProblems(post, { ...site, imageExists }, { story, notesField: 'notes_for_keith', maxGaps: 3, maxWords });
+  const imageExists = site.hasImage ?? ((image) => existsSync(path.join(site.siteDir, 'src/content/blog', slug, image)));
+  const problems = postProblems(post, { ...site, imageExists }, { story: true, notesField: '"For Keith"', maxGaps: 3, maxWords, minWords, wordAim });
   return [...new Set([checkSlug(slug, site), ...problems.map((problem) => problem.message)].filter(Boolean))];
+}
+
+const number = (value) => value.toLocaleString('en-GB');
+
+/**
+ * What the kind of post asks of a draft beyond the site's own rules: its length, no code
+ * blocks where the kind has none, and screenshots in a showcase that has some to use.
+ * @param {{ form: string, limit: number, structured?: boolean, codeAllowed?: boolean, images?: number }} rules
+ *   `limit` is the most words it may run to (wordLimit in prompts.mjs). `structured` is a post
+ *   that follows Keith's own list of points, which sets its own length. `codeAllowed` is for a
+ *   post whose notes or rough draft show code themselves. `images` is how many were fetched.
+ * @returns {{ options: object, problems: (post: object) => string[] }}
+ */
+export function formRules({ form, limit, structured = false, codeAllowed = false, images = 0 }) {
+  const kind = FORMS[form];
+  if (!kind) return { options: { maxWords: limit }, problems: () => [] };
+  const [low, high] = kind.words;
+  const options = structured
+    ? { maxWords: limit }
+    : { maxWords: limit, minWords: Math.max(500, low - 100), wordAim: `This kind of post runs ${number(low)} to ${number(high)} words.` };
+  const wanted = form === 'showcase' ? Math.min(3, images) : 0;
+  return {
+    options,
+    problems(post) {
+      const found = [];
+      if (!kind.code && !codeAllowed && !structured && /^\s*(`{3,}|~{3,})/m.test(post.body)) {
+        found.push(`This kind of post (${form}) has no code blocks. Say what it does in plain words, and link to the repository for anyone who wants the code.`);
+      }
+      const shown = (post.body.match(/!\[[^\]]*\]\(\.\//g) ?? []).length;
+      if (shown < wanted) found.push(`A showcase shows the app. Use at least ${wanted} of the images in available_images, each where the text describes what it shows. This one uses ${shown}.`);
+      return found;
+    },
+  };
 }
 
 const SHINGLE = 10;
@@ -85,7 +110,7 @@ export function findLeaks(text, privateShingles, publicShingles) {
  * @returns {string | null} the tail of the failing output, or null on success
  */
 export function buildSite(siteDir) {
-  const { OPENAI_API_KEY, GITHUB_TOKEN, GH_TOKEN, ...env } = process.env;
+  const { OPENAI_API_KEY, ANTHROPIC_API_KEY, GITHUB_TOKEN, GH_TOKEN, ...env } = process.env;
   for (const args of [['run', 'check'], ['run', 'build']]) {
     console.log(`npm ${args.join(' ')}`);
     const result = spawnSync('npm', args, {

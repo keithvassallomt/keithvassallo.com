@@ -333,7 +333,56 @@ export function createGitHubTools(excluded) {
     return bytes;
   }
 
-  return { definitions: TOOL_DEFINITIONS, run, imageBytes };
+  /**
+   * What Keith has committed and released in his public repositories since a date, as text
+   * for the ideas desk: gathered by code, so pitching needs no tool calls. Forks, archived
+   * repositories and excluded ones are left out, and so are the site's own "Published blog
+   * post" commits. Ends with his other projects, which may still be worth a showcase.
+   */
+  async function recentActivity({ since, maxRepos = 12, maxCommits = 25 }) {
+    const all = (await handlers.list_repositories()).filter((repo) => !repo.fork && !repo.archived);
+    const active = all.filter((repo) => repo.last_push >= since).slice(0, maxRepos);
+    const sections = await Promise.all(
+      active.map(async (repo) => {
+        const base = `/repos/${OWNER}/${repo.name}`;
+        let commits, releases;
+        try {
+          [commits, releases] = await Promise.all([
+            api(`${base}/commits?since=${since}T00:00:00Z&per_page=${maxCommits * 2}`),
+            api(`${base}/releases?per_page=5`),
+          ]);
+        } catch (error) {
+          // An empty repository answers 409. One unreadable repository mustn't cost the digest
+          if (!(error instanceof ToolError)) throw error;
+          return null;
+        }
+        const work = (commits ?? []).map(summariseCommit).filter((commit) => !/^(Published|Updated|Unpublished) blog post\b|^Merge /i.test(commit.message));
+        const released = (releases ?? []).filter((release) => !release.draft && (release.published_at ?? '') >= since);
+        if (!work.length && !released.length) return null;
+        return [
+          `## ${repo.name}${repo.created >= since ? ' (new repository)' : ''}`,
+          '',
+          repo.description || 'No description.',
+          ...(repo.homepage ? [`Homepage: ${repo.homepage}`] : []),
+          '',
+          ...released.map((release) => `Release ${release.tag_name}${release.name && release.name !== release.tag_name ? ` "${release.name}"` : ''}, ${release.published_at.slice(0, 10)}: ${clip((release.body ?? '').replace(/\s+/g, ' ').trim(), 600) || 'no notes'}`),
+          ...(released.length ? [''] : []),
+          `Commits since ${since}${work.length > maxCommits ? ` (the latest ${maxCommits} of ${work.length} or more)` : ''}:`,
+          ...work.slice(0, maxCommits).map((commit) => `- ${commit.date} ${commit.message}`),
+        ].join('\n');
+      }),
+    );
+    const shown = new Set(active.map((repo) => repo.name));
+    const others = all.filter((repo) => !shown.has(repo.name)).slice(0, 30);
+    return [
+      ...sections.filter(Boolean),
+      ...(others.length
+        ? [`## His other public projects\n\n${others.map((repo) => `- ${repo.name}: ${repo.description || 'no description'} (last push ${repo.last_push})`).join('\n')}`]
+        : []),
+    ].join('\n\n');
+  }
+
+  return { definitions: TOOL_DEFINITIONS, run, imageBytes, recentActivity };
 }
 
 function summariseCommit(commit) {
