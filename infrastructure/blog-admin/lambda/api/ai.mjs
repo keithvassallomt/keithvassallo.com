@@ -19,7 +19,12 @@ const AI_WORKFLOW = 'blog-ai.yml';
 // Under DynamoDB's 400 KB an item, with room for the key and attribute names
 const JOB_LIMIT = 380_000;
 const TIERS = ['luna', 'terra', 'sol', 'astra'];
+// Anthropic's models, cheapest first. The job runs any model whose name starts "claude-" on
+// Anthropic's API and everything else on OpenAI's (scripts/blog-draft/llm.mjs)
+const CLAUDE_TIERS = ['haiku', 'sonnet', 'opus'];
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+/** A model a run may be asked to write with: one of OpenAI's or one of Anthropic's. */
+export const MODEL_NAME = /^(gpt|claude)-[\w.-]+$/;
 export const IMAGE_MODELS = ['gpt-image-2.5-flare', 'gpt-image-2'];
 
 export const AI_DEFAULTS = {
@@ -65,10 +70,30 @@ function estimate(cost, tokens) {
   return ((tokens.input - tokens.cached) * cost.input + tokens.cached * (cost.cache_read ?? cost.input) + tokens.output * cost.output) / 1e6;
 }
 
+/** Anthropic's models on models.dev that reason and call tools and aren't deprecated: the newest Haiku, Sonnet and Opus. */
+function claudeModels(data) {
+  const versionOf = (id) => id.match(/^claude-[a-z]+-([\d-]+)$/)[1].split('-').map(Number);
+  const newerClaude = (a, b) => {
+    const [x, y] = [versionOf(a), versionOf(b)];
+    for (let i = 0; i < Math.max(x.length, y.length); i++) if ((x[i] ?? 0) !== (y[i] ?? 0)) return (x[i] ?? 0) > (y[i] ?? 0);
+    return false;
+  };
+  const picked = new Map();
+  for (const model of Object.values(data.anthropic?.models ?? {})) {
+    // Dated snapshots and "latest" aliases are left out: the plain name is the one to run
+    const tier = model.id.match(/^claude-(haiku|sonnet|opus)-\d{1,2}(-\d{1,2})?$/)?.[1];
+    if (!tier || !model.reasoning || !model.tool_call || model.status === 'deprecated') continue;
+    const best = picked.get(tier);
+    if (!best || newerClaude(model.id, best.id)) picked.set(tier, { ...model, generation: 'claude', tier });
+  }
+  return CLAUDE_TIERS.map((tier) => picked.get(tier)).filter(Boolean);
+}
+
 /**
  * OpenAI's models on models.dev that reason, call tools and return structured output, aren't
  * deprecated and aren't pro, mini, nano, codex or preview variants: the newest of each tier in
- * each generation the settings allow. Plus any newer generation, so Settings can offer it.
+ * each generation the settings allow. Then Anthropic's newest Haiku, Sonnet and Opus. Plus any
+ * newer OpenAI generation, so Settings can offer it.
  */
 export async function listModels() {
   const settings = await aiSettings();
@@ -95,9 +120,10 @@ export async function listModels() {
     if (better) picked.set(key, { ...model, generation, tier });
   }
   const typical = await typicalTokens();
-  const models = [...picked.values()]
-    .sort((a, b) => settings.generations.indexOf(a.generation) - settings.generations.indexOf(b.generation) || TIERS.indexOf(a.tier) - TIERS.indexOf(b.tier))
-    .map((model) => ({
+  const models = [
+    ...[...picked.values()].sort((a, b) => settings.generations.indexOf(a.generation) - settings.generations.indexOf(b.generation) || TIERS.indexOf(a.tier) - TIERS.indexOf(b.tier)),
+    ...claudeModels(data),
+  ].map((model) => ({
       id: model.id,
       name: model.name,
       tier: model.tier,
@@ -106,7 +132,7 @@ export async function listModels() {
       cost: model.cost ? { input: model.cost.input, cached: model.cost.cache_read ?? model.cost.input, output: model.cost.output } : null,
       estimate: Object.fromEntries(Object.entries(typical).map(([kind, tokens]) => [kind, estimate(model.cost, tokens)])),
       efforts: model.reasoning_options?.find((option) => option.type === 'effort')?.values ?? EFFORTS,
-    }));
+  }));
   const allowedNewest = settings.generations.reduce((best, generation) => (newer(`${generation}`, best) ? generation : best), 'gpt-0');
   const unlisted = [...new Set(usable.map((model) => model.id.match(/^(gpt-\d+(?:\.\d+)?)/)[1]))].filter(
     (generation) => !generationOf(generation, settings.generations) && newer(generation, allowedNewest),
@@ -133,7 +159,7 @@ export async function saveAiSettings(input = {}) {
   const current = await aiSettings();
   const next = { ...current };
   if (input.defaultModel !== undefined) {
-    if (typeof input.defaultModel !== 'string' || !/^gpt-[\w.-]+$/.test(input.defaultModel)) throw new HttpError(400, 'That isn’t a model name');
+    if (typeof input.defaultModel !== 'string' || !MODEL_NAME.test(input.defaultModel)) throw new HttpError(400, 'That isn’t a model name');
     next.defaultModel = input.defaultModel;
   }
   if (input.effort !== undefined) {
@@ -209,7 +235,7 @@ async function underCap() {
 
 async function choices(input, settings) {
   const model = input.model ?? settings.defaultModel;
-  if (typeof model !== 'string' || !/^gpt-[\w.-]+$/.test(model)) throw new HttpError(400, 'Choose a model');
+  if (typeof model !== 'string' || !MODEL_NAME.test(model)) throw new HttpError(400, 'Choose a model');
   const effort = input.effort ?? settings.effort;
   if (!EFFORTS.includes(effort)) throw new HttpError(400, `Reasoning effort is one of ${EFFORTS.join(', ')}`);
   const imageModel = input.imageModel ?? settings.imageModel;
@@ -395,5 +421,5 @@ async function notesFile(postId, jobId) {
 export async function aiNotes(id) {
   const post = await loadPost(id);
   const [latest, briefRun] = await Promise.all([notesFile(id, post.ai?.latest?.job), notesFile(id, post.ai?.brief)]);
-  return { latest, brief: briefRun?.brief ?? null, briefRun: briefRun ? { job: briefRun.job, kind: briefRun.kind, at: briefRun.at, model: briefRun.model, cost: briefRun.cost, usage: briefRun.usage, summaries: briefRun.summaries, notesForKeith: briefRun.notesForKeith, problems: briefRun.problems, writingNotes: briefRun.writingNotes, attempts: briefRun.attempts } : null };
+  return { latest, brief: briefRun?.brief ?? null, briefRun: briefRun ? { job: briefRun.job, kind: briefRun.kind, at: briefRun.at, model: briefRun.model, models: briefRun.models, cost: briefRun.cost, usage: briefRun.usage, summaries: briefRun.summaries, notesForKeith: briefRun.notesForKeith, problems: briefRun.problems, writingNotes: briefRun.writingNotes, attempts: briefRun.attempts, titleAlternatives: briefRun.titleAlternatives, reviews: briefRun.reviews, punchedUp: briefRun.punchedUp, factCheck: briefRun.factCheck } : null };
 }

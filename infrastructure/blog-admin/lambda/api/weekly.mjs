@@ -5,7 +5,7 @@
 import { randomUUID } from 'node:crypto';
 import { PutCommand, QueryCommand } from '@aws-sdk/lib-dynamodb';
 import { notesTooLong } from '../../../../src/lib/private-notes.mjs';
-import { aiSettings, generatePost, spend } from './ai.mjs';
+import { MODEL_NAME, aiSettings, generatePost, spend } from './ai.mjs';
 import { EDITABLE, allPosts } from './posts.mjs';
 import { HttpError, TABLE, db, now, setting } from './store.mjs';
 
@@ -76,7 +76,7 @@ export async function saveWeekly(input = {}) {
     next.topic = input.topic;
   }
   if (input.model !== undefined) {
-    if (input.model !== null && !/^gpt-[\w.-]+$/.test(input.model)) throw new HttpError(400, 'That isn’t a model name');
+    if (input.model !== null && !MODEL_NAME.test(input.model)) throw new HttpError(400, 'That isn’t a model name');
     next.model = input.model;
   }
   if (input.skip !== undefined) next.skip = input.skip === 'next' ? nextRun() : null;

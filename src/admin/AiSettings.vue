@@ -51,7 +51,7 @@ async function save() {
 <template>
   <section class="card section">
     <h2 class="hd">AI models</h2>
-    <p class="sec">From models.dev: OpenAI's models that reason, call tools and return structured output, newest of each tier in the generations you allow. The default is used for every run unless you pick another.</p>
+    <p class="sec">From models.dev: OpenAI's models that reason, call tools and return structured output, newest of each tier in the generations you allow, then Anthropic's newest Haiku, Sonnet and Opus. The default writes every post unless you pick another. With an Anthropic key set, the pitches, research, bus test and fact check run on Claude models whichever writes.</p>
     <p v-if="!form && !message" class="muted">Loading</p>
     <template v-if="form">
       <div class="generations">
@@ -76,7 +76,7 @@ async function save() {
           <span class="num muted">{{ dollars(model.estimate?.generate) }}</span>
         </label>
       </div>
-      <p class="muted small-note">Per million tokens. A run's estimate is a generated post, before web searches and the cover.</p>
+      <p class="muted small-note">Per million tokens. A run's estimate is a generated post, before web searches and the cover, priced as if the writer's model did every stage, so it runs high for the dearer models.</p>
 
       <div class="grid">
         <label><span class="label">Reasoning effort</span>

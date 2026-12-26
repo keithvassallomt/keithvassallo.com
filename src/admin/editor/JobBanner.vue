@@ -14,7 +14,20 @@ const STAGES = {
   pin: [['queued', 'Waiting to start'], ['preparing', 'Setting the pin'], ['building', 'Checking the site builds'], ['committing', 'Committing to main'], ['deploying', 'Deploying'], ['live', 'Done']],
 };
 STAGES.delete = STAGES.unpublish;
-STAGES.generate = [['queued', 'Waiting to start'], ['starting', 'Starting'], ['researching', 'Research'], ['drafting', 'Facts-first draft'], ['editing', 'Story edit'], ['cover', 'Cover'], ['checking', 'Checks and build'], ['saving', 'Saving']];
+// Pitches run only when the post has no topic, and the punch-up only when the bus test's reader wasn't held
+STAGES.generate = [
+  ['queued', 'Waiting to start'],
+  ['starting', 'Starting'],
+  ['pitching', 'Pitches, if it has no topic'],
+  ['researching', 'Research'],
+  ['drafting', 'Writing, with the checks and build'],
+  ['reviewing', 'Bus test'],
+  ['punching', 'Punch-up, if it needs one'],
+  ['factchecking', 'Fact check'],
+  ['cover', 'Cover'],
+  ['checking', 'Checks and build'],
+  ['saving', 'Saving'],
+];
 STAGES.revise = [['queued', 'Waiting to start'], ['starting', 'Starting'], ['revising', 'Revising, with the checks and build'], ['saving', 'Saving']];
 STAGES.cover = [['queued', 'Waiting to start'], ['starting', 'Starting'], ['cover', 'Drawing the cover'], ['saving', 'Saving']];
 const TITLES = {
