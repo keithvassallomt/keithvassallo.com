@@ -57,8 +57,9 @@ same stages on a laptop without the admin, to try a change before it runs for re
    repositories, gathered by code, and searches the week's tech news. It pitches eight posts,
    best first. The code holds it to exactly three from his commits (sent back once if not), then
    picks which is written: the best-ranked pitch the mix allows, which is never two posts about
-   his own work running and one such post after two that weren't. The history comes from the
-   briefs the workflow saves in blog-private.
+   his own work running and one such post after two that weren't (the Weekly page sets that
+   number, from one to four). The history comes from the briefs the workflow saves in
+   blog-private. The other seven pitches stay beside the draft as cards (below).
 2. **Research.** A short fact sheet for the writer, or for one of his apps the files that
    describe it (read in full) and up to six screenshots.
 3. **Writing.** One pass by the writer, in Keith's voice from the start, replying in Markdown
@@ -68,9 +69,34 @@ same stages on a laptop without the admin, to try a change before it runs for re
    it back up to three times.
 4. **Bus test.** A different model scores the draft out of 5 as a bored tech person would. Below
    the bar, the writer gets one punch-up, which stands unless it fails the checks or scores lower.
+   If the job's own pick is still below the bar after that, the next pitch the mix allows is
+   written too, and the better of the two is kept.
 5. **Fact check.** Facts only: a wrong one is corrected in place by an exact replacement, a
    doubtful one is flagged in the AI notes.
-6. **Cover**, then the save.
+6. **Cover**, then the save. A showcase gets a real screenshot, put on the blog's dark ground
+   by code (`screenshot-cover.mjs`, no image model): the first one the post shows that is big
+   enough to be a screenshot, so an avatar or a thin strip is passed over. Every other post,
+   and a showcase with no such screenshot, gets a drawing of a literal, funny scene in the
+   house style chosen in Settings (`src/lib/cover-styles.mjs`, clay models unless changed). The writer proposes three
+   scenes: the first is drawn, and the others wait under Other covers in Details, beside the
+   post's own screenshots, any of which can become the cover in the browser. Both kinds take
+   the category's colour from `src/styles/blog-palette.css`.
+
+Before a generate job starts, it catches up on what Keith has published since the last one
+(`scripts/blog-admin/learn.mjs`), looking only at posts that went live from 27 December 2026 on.
+A post that is mostly his own words joins his voice samples as
+`voice/published-<date>-<slug>.md` in blog-private, of which the writer reads the newest three:
+one he wrote himself, or an AI draft of which at least half the published text is sentences
+he wrote or changed by hand (`HEAVY_EDIT`). A draft published much as the AI left it is not a
+sample, since it would teach the writer its own voice back. Where the AI drafted the post, a
+model compares its last version with what he published and saves up to three style lessons
+from his edits, once for each post. Both are commits in blog-private, and the draft's AI notes
+say what was learned.
+
+`scripts/blog-draft/regress.mjs` writes the five saved briefs in blog-private's `regression/`
+folder again and sets the bus test's scores beside the ones on record, for checking a change to
+the prompts or the models before it goes live. Each case is written by the model its scores on
+record were written by, unless `--model` names another.
 
 The model chosen in the admin is the writer, from OpenAI or Anthropic (a name starting `claude-`
 goes to Anthropic). With `ANTHROPIC_API_KEY` set in blog-private, the other stages run on Claude
@@ -93,7 +119,11 @@ finishing at the same moment both land.
   same for any idea. The idea comes out before the post is made, so two runs can't take the same
   one, and git keeps it if anything fails after.
 - Lessons are bullets under dated headings. Revisions add a section named after the post; lessons
-  added by hand go under "added by Keith". An edit changes only that lesson's lines.
+  added by hand go under "added by Keith"; lessons from his edits before publishing say so. An
+  edit changes only that lesson's lines.
+- `notes/pitch-picks.md` records what Keith did with the pitches: one line each time he has a
+  card written instead of the job's pick, keeps one for later or asks for a fresh batch. Only
+  the ideas desk reads it, to learn what to pitch.
 
 The AI job saves its lessons the same way, with the workflow's own token, as it goes; the
 workflow commits only the brief at the end.
@@ -103,26 +133,38 @@ workflow commits only the brief at the end.
 A post made from one of Keith's ideas is about that idea: there are no pitches, and the research
 is about it alone.
 
-- **Needs you.** If the idea doesn't say what Keith thinks, the research stops instead of
-  guessing. The post gets an `ask` (the angles the evidence supports and up to three questions),
-  shows as Needs you, and the notifier sends a "Needs your angle" email and notification. His
-  answers go to `POST /posts/{id}/generate` as `answers`: the API adds them to the notes in his
-  words, and the new run (`resumeFrom`) reuses the first run's evidence with a smaller search
-  budget. Let the AI choose (`answers.choose`) writes with the AI's pick and asks on the draft.
-  Put it back in Ideas returns the idea to the top of the queue and bins the post.
+- **Cards.** A draft comes with the posts it could have been instead, on the post as `pitches`
+  and in the editor's Pitches panel: the seven pitches the job didn't write, or, when Keith's
+  idea didn't say what he thinks, the other angles the evidence supports (the first angle is
+  the one written, and the draft asks whether it matches his view). `POST /posts/{id}/pitches`
+  takes `{ action, id }`. `write` has that card written instead: a pitch is written without
+  pitching again, an angle goes into the brief in his words and the new run (`resumeFrom`)
+  reuses the first run's evidence with a smaller search budget. `later` adds the card to his
+  ideas. `fresh` replaces the pitches with a new batch and leaves the draft alone (a generate
+  job with `pitchOnly`, about ten cents). The draft a card replaces stays in History.
+- **Needs you.** Until 26 December 2026 the research stopped to ask for his angle instead. A
+  post still waiting from then shows as Needs you and is answered as before (`answers` on
+  `POST /posts/{id}/generate`).
 - **Gaps.** Where a draft needs Keith's own experience or verdict, the AI leaves a
   `> [!KEITH] label` blockquote with the question on the next line (three at most), instead of
-  inventing it. The preview shows each as a dashed yellow box; the editor's For you panel and
-  Checks list them; and both the Publish dialog and the API refuse to publish while one is left.
+  inventing it. The preview shows each as a dashed yellow box; the editor's For you panel, which
+  appears only while there are gaps, and Checks list them; and both the Publish dialog and the API refuse to publish while one is left.
   What he types in For you replaces the gap word for word.
 - **Questions.** The draft's `questions` are a field of the post (`{ id, text, answer, left }`), so
-  answers save with the post as he types. A revision sends answered ones as his own statements
-  and left-out ones as settled, and returns the questions still open.
-- **Notes for the AI.** Generate reads all of them. A revision sends only the lines added or
-  edited since a run last read them: Generate and Revise record the notes they read as
-  `notesSeen` on the post. Deleted lines don't go, since a note he's done with may simply have
-  been handled. A post drafted before `notesSeen` existed compares against the snapshot of the
-  job that generated it.
+  answers save with the post as he types, in the Revise panel. A revision sends answered ones
+  as his own statements and left-out ones as settled, and returns the questions still open.
+- **Revise.** One panel takes everything Keith wants changed: what he asks for in his own
+  words, notes pinned to passages (select text in the preview, or tap a paragraph on a phone),
+  and his answers. A touch-up changes what he asked for and leaves the rest alone. A rewrite
+  (`scope: 'rewrite'`) starts again from the brief, then meets the bus test and one punch-up as a
+  first draft does. Each revision is kept on the post's `thread` (what he asked, what changed),
+  which the panel shows and the next revision reads, so a new request doesn't undo an old one.
+- **The brief.** The post's notes for the AI, shown as Brief above the editor. Generate reads all
+  of it. Once the AI has drafted the post it is read-only until Keith chooses Edit brief and
+  rewrite. A revision sends only the lines added or edited since a run last read them: Generate
+  and Revise record the notes they read as `notesSeen` on the post. Deleted lines don't go,
+  since a note he's done with may simply have been handled. A post drafted before `notesSeen`
+  existed compares against the snapshot of the job that generated it.
 - **Keith's structure.** When the notes set out how the post is built or the points it must make,
   the research sets `keiths_structure` in the brief. The writer then keeps all of his points in
   his order, where an earlier pipeline cut a post down to one example and turned 18 arguments
