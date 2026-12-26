@@ -171,8 +171,9 @@ Any network without a blurb falls back to the `description`.
 - Don't leave notes for Keith inside the post, including HTML comments: comments are invisible on the
   page but published in its source.
 - Skip filler: no "In today's fast-paced world", "Let's dive in", "In conclusion" or "Happy coding!".
-- Typical length is 800 to 1,800 words. A post that works through Keith's own list of points runs
-  as long as they need. Reading time is calculated automatically.
+- Length depends on the kind of post (see [Post forms](#post-forms)): a take runs 600 to 1,100
+  words, a showcase 500 to 1,000. A post that works through Keith's own list of points runs as
+  long as they need. Reading time is calculated automatically.
 
 ### Structure
 
@@ -193,23 +194,27 @@ Any network without a blurb falls back to the `description`.
 
 ### Post forms
 
-Every post is built on one concrete example that it keeps returning to as it develops. Explain each
-point with the example in front of the reader, rather than arguing about the subject in the
-abstract. What the example is depends on the kind of post, which the brief names:
+Most posts are for tech people in general, not only for programmers, so most have no code in
+them. The kind of post decides its shape and its length. The AI's writer is told these same
+shapes (`FORMS` in `scripts/blog-draft/prompts.mjs`), and its checks hold it to the word range,
+to no code blocks where the kind has none, and to screenshots in a showcase.
 
-| Form | The running example | Shape |
-| --- | --- | --- |
-| `tutorial` | Code, complete at every stage | Context, the starting code and what it costs, the change, a realistic mistake, the fix, an edge case, the recommended pattern, the verdict |
-| `project` | Keith's project as it actually behaves | Why he built it, what it does in ordinary words, how it works (real code or screenshots), what works and what doesn't, where to get it |
-| `review` | Keith's actual setup and what happened | The verdict early, the setup, problem by problem with what he tried, what's genuinely good, the final judgement |
-| `opinion` | One real case that shows why Keith is right | The position early, the case, the strongest objection answered in a few sentences on that case, the verdict |
-| `teaching` | A situation from Keith's notes (anonymised) or a cited study | What happened or what the research found, why it matters, what he does about it, how he'd know it works |
-| `policy` | The actual wording of the rule or announcement | What changed, quoted, who it affects with a concrete example, Keith's angle, what to do now |
+| Form | Words | Code | Shape |
+| --- | --- | --- | --- |
+| `take` | 600 to 1,100 | None | Open with the take, or the scene that makes the reader feel the annoyance. One clear target: the people or the company responsible, not the technology. Spell out the absurd thing as a numbered list, step by step, at least once. One objection at most, knocked down in a few sentences. The verdict |
+| `showcase` | 500 to 1,000 | None | The annoyance the app removes, then what Keith built, with a link. A tour of four to six things it lets you do, each under a heading that says what you get, with a screenshot where one fits (at least three when the project has them). One short paragraph at most on how it works inside, with a link to GitHub. How to get it, and the verdict |
+| `build-story` | 600 to 1,200 | None | What annoyed him, what he tried, what finally worked, what it's like now. The feature or the fix is the plot, and the code is not. Screenshots where there are some |
+| `classroom` | 600 to 1,200 | None | What actually happens when you teach people to code or to use AI, only from what Keith has really seen or said. What works, what doesn't, and what he does about it |
+| `explainer` | 600 to 1,400 | Where it helps | What the thing is, in the first three sentences, in words a person who doesn't code would use. Then whether it matters, and to whom |
+| `tutorial` | 800 to 2,500 | At every stage | Only when Keith asks for one. One concrete example that develops section by section (see below) |
 
 Whatever the form, resolve what you raise: a problem the post points out is fixed before the
-section ends, or the post says plainly that it can't be. An objection is answered on the same
-example, ideally by improving it, rather than by switching to a new hypothetical. Cover fewer
-points and give each its example.
+section ends, or the post says plainly that it can't be. Don't build a post around one worked
+example or case study unless it is a tutorial or Keith's notes ask for one.
+
+A showcase is written for someone who might install the app, never for someone who might review
+its pull requests. It shows what the app does, with screenshots beside the features they show. It
+doesn't explain the code.
 
 **Tutorials and technical explainers** (these come from Keith's own rewrite of a draft):
 
@@ -226,8 +231,8 @@ points and give each its example.
 - Writing "we" and "our code" presents a worked example, not a claim that Keith ran it: never
   invent output, timings or test results.
 
-Other forms have no code quota. Use code where the subject has some, and let screenshots, the
-quoted wording of a rule or a table of the real setup do the showing.
+The other forms have no code quota, and most have no code at all. Let screenshots, a numbered
+list of what actually happens or the quoted wording of a rule do the showing.
 
 ### Avoiding walls of text
 

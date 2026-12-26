@@ -15,7 +15,7 @@ is the plan it was built from, stage by stage; this page is how it fits together
 | `blog-ai.yml` in blog-private | AI jobs: generate, revise and new covers, the weekly draft included. Runs `scripts/blog-admin/ai-job.mjs` with the private material |
 | `public/admin-sw.js` | The service worker: notifications on the devices allowed in Settings, and the app's own files kept for opening offline |
 | `public/admin.webmanifest`, `public/admin-icons/` | The installed app: its icons (drawn by `scripts/admin-icons.mjs`), long-press shortcuts and the share target |
-| `scripts/blog-draft/` | The AI's building blocks: the prompts, the OpenAI client, the write and check loop, the cover, the research tools and the images it takes from GitHub |
+| `scripts/blog-draft/` | The AI's building blocks: the stages of a generate job (`pipeline.mjs`), the prompts, the OpenAI and Anthropic clients behind one switch (`llm.mjs`), the write and check loop, the cover, the research tools, the images it takes from GitHub, and a dry run (`try.mjs`) |
 | `src/lib/post-checks.mjs` | The writing guide's rules, shared by the editor and the AI jobs |
 | `src/lib/post-file.mjs` | Reading and writing a post's `index.md` |
 | `src/lib/private-notes.mjs` | The format of the ideas and style lessons files in blog-private, and saving them on GitHub |
@@ -47,6 +47,36 @@ its repository's `main` branch can take.
   page does the same, without the checks. It used to be `blog-ai.yml`'s own GitHub schedule, until
   that never fired on its first Saturday (31 October 2026).
 
+## How a post is generated
+
+`scripts/blog-draft/pipeline.mjs` is the whole flow, and `scripts/blog-draft/try.mjs` runs the
+same stages on a laptop without the admin, to try a change before it runs for real.
+
+1. **Pitches**, only when the post has no notes and no body, and the ideas queue is empty. A
+   cheap model is given a digest of the last four weeks of commits and releases in Keith's public
+   repositories, gathered by code, and searches the week's tech news. It pitches eight posts,
+   best first. The code holds it to exactly three from his commits (sent back once if not), then
+   picks which is written: the best-ranked pitch the mix allows, which is never two posts about
+   his own work running and one such post after two that weren't. The history comes from the
+   briefs the workflow saves in blog-private.
+2. **Research.** A short fact sheet for the writer, or for one of his apps the files that
+   describe it (read in full) and up to six screenshots.
+3. **Writing.** One pass by the writer, in Keith's voice from the start, replying in Markdown
+   (`post-format.mjs` reads it into the post's fields, with five other titles). The checks, the
+   kind of post's own rules (`FORMS` in `prompts.mjs`: its word range, no code blocks in a take
+   or a showcase, screenshots in a showcase), the private-material check and a draft build send
+   it back up to three times.
+4. **Bus test.** A different model scores the draft out of 5 as a bored tech person would. Below
+   the bar, the writer gets one punch-up, which stands unless it fails the checks or scores lower.
+5. **Fact check.** Facts only: a wrong one is corrected in place by an exact replacement, a
+   doubtful one is flagged in the AI notes.
+6. **Cover**, then the save.
+
+The model chosen in the admin is the writer, from OpenAI or Anthropic (a name starting `claude-`
+goes to Anthropic). With `ANTHROPIC_API_KEY` set in blog-private, the other stages run on Claude
+models whichever writes (`stageModels` in `llm.mjs`); without it, everything runs on OpenAI. The
+cover is always OpenAI's image model.
+
 ## Ideas and style lessons
 
 The Ideas page is `notes/ideas.md` in blog-private and the Style lessons page is
@@ -70,8 +100,8 @@ workflow commits only the brief at the end.
 
 ## Your ideas, your angle and your words
 
-A post made from one of Keith's ideas is about that idea: the research builds the brief around
-it alone, without the usual shortlist across categories, and never skips it.
+A post made from one of Keith's ideas is about that idea: there are no pitches, and the research
+is about it alone.
 
 - **Needs you.** If the idea doesn't say what Keith thinks, the research stops instead of
   guessing. The post gets an `ask` (the angles the evidence supports and up to three questions),
@@ -94,12 +124,12 @@ it alone, without the usual shortlist across categories, and never skips it.
   been handled. A post drafted before `notesSeen` existed compares against the snapshot of the
   job that generated it.
 - **Keith's structure.** When the notes set out how the post is built or the points it must make,
-  the research sets `keiths_structure` in the brief. Every writing pass then keeps all of his
-  points in his order, and the running example threads through them instead of replacing them:
-  the Story edit used to cut a post down to its example, which turned 18 arguments into one
-  anecdote (21 November 2026). The brief's `max_words` lets such a post run past the usual
-  2,500-word check, up to 6,000. The job stores it on the post as `maxWords`, which the editor's
-  checks and later revisions use.
+  the research sets `keiths_structure` in the brief. The writer then keeps all of his points in
+  his order, where an earlier pipeline cut a post down to one example and turned 18 arguments
+  into one anecdote (21 November 2026). The brief's `max_words` lets such a post run past the
+  usual 2,500-word check, up to 6,000. The job stores it on the post as `maxWords`, which the
+  editor's checks and later revisions use, beside `form`, the kind of post, whose own word range
+  binds the AI's writing only.
 
 ## Images from GitHub
 
