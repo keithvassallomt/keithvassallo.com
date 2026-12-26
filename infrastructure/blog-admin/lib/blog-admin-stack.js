@@ -433,6 +433,7 @@ export class BlogAdminStack extends Stack {
       '/posts/{id}/pin': [HttpMethod.POST, HttpMethod.DELETE],
       '/posts/{id}/repo': [HttpMethod.POST],
       '/posts/{id}/generate': [HttpMethod.POST],
+      '/posts/{id}/pitches': [HttpMethod.POST],
       '/posts/{id}/revise': [HttpMethod.POST],
       '/posts/{id}/cover': [HttpMethod.POST],
       '/posts/{id}/ai': [HttpMethod.GET],

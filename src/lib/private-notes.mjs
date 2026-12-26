@@ -1,7 +1,8 @@
-// The two files in blog-private that the admin edits: Keith's ideas (notes/ideas.md), which
-// the research stage reads, and his style lessons (instructions/keith-feedback.md), which every
-// writing stage reads. Both stay plain markdown that the model reads and Keith can edit by
-// hand. This parses and writes them for the admin's API and the AI jobs, and edits them on
+// The files in blog-private that the admin edits: Keith's ideas (notes/ideas.md), which the
+// research stage reads, his style lessons (instructions/keith-feedback.md), which every
+// writing stage reads, and the record of what he did with the pitches (notes/pitch-picks.md),
+// which the ideas desk reads. All stay plain markdown that the model reads and Keith can edit
+// by hand. This parses and writes them for the admin's API and the AI jobs, and edits them on
 // GitHub: each change reads the file and writes it back against its sha, trying again if
 // something else saved in between, so two changes at once never lose either.
 
@@ -149,6 +150,22 @@ export function changeIdea(text, id, change) {
   if (next) ideas[index] = next;
   else ideas.splice(index, 1);
   return serialiseIdeas({ ...parsed, ideas });
+}
+
+// ---- what Keith did with the pitches --------------------------------------------------------
+
+// notes/pitch-picks.md: one line for each thing Keith did with a pitch the job made. Only the
+// ideas desk reads it, to learn which pitches he goes for (scripts/blog-draft/pipeline.mjs).
+export const PICKS_FILE = 'notes/pitch-picks.md';
+const PICKS_KEPT = 80;
+const PICKS_PREAMBLE = `# What Keith did with the pitches
+
+One line for each thing Keith did with a pitch the ideas desk made, oldest first. A pitch he had written or saved is the kind he wants more of. A batch he sent back is the kind he doesn't.`;
+
+/** Adds a line to the record, keeping the newest PICKS_KEPT. */
+export function addPick(text, day, what) {
+  const kept = lines(text).filter((line) => line.startsWith('- '));
+  return `${PICKS_PREAMBLE}\n\n${[...kept, `- ${day}: ${oneLine(what)}`].slice(-PICKS_KEPT).join('\n')}\n`;
 }
 
 // ---- style lessons -------------------------------------------------------------------------

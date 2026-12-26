@@ -3,7 +3,8 @@
 // with the blog's prose.css. It sits in a sandboxed frame with scripts off, so nothing in a
 // post (AI text comes partly from web pages) can run with the admin's session. The frame
 // shares the admin's origin so the fonts load, and so the admin can read a selection for a
-// revision note and mark the passages that have one.
+// revision note and mark the passages that have one. On a phone, where selecting text is
+// fiddly, a tap on a paragraph chooses the whole of it.
 import { onMounted, ref, watch } from 'vue';
 import prose from '../../styles/prose.css?raw';
 
@@ -12,6 +13,8 @@ const props = defineProps({
   title: { type: String, default: '' },
   /** Passages to mark, for revision notes */
   marks: { type: Array, default: () => [] },
+  /** Whether a tap on a paragraph chooses it, for a note */
+  tap: { type: Boolean, default: false },
 });
 const emit = defineEmits(['selection', 'scroll', 'rendered']);
 
@@ -127,10 +130,21 @@ function selectionChanged() {
   }, 200);
 }
 
+/** A tap on a paragraph, a list item, a quote or a heading selects all of it. */
+function tapped(event) {
+  if (!props.tap) return;
+  const selection = doc()?.getSelection();
+  // A selection Keith made himself stands, and links and images do what they always do
+  if (!selection || !selection.isCollapsed || event.target.closest('a, img, pre, .code-block, .diagram')) return;
+  const block = event.target.closest('p, li, blockquote, h2, h3, h4, h5, h6, td');
+  if (block?.closest('.prose')) selection.selectAllChildren(block);
+}
+
 onMounted(() => {
   frame.value.addEventListener('load', () => {
     ready = true;
     frame.value.contentDocument.addEventListener('selectionchange', selectionChanged);
+    frame.value.contentDocument.addEventListener('click', tapped);
     frame.value.contentWindow.addEventListener('scroll', () => emit('scroll'), { passive: true });
     show();
   });

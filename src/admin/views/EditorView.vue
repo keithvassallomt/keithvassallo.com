@@ -5,11 +5,11 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { api } from '../api.js';
-import { siteData, slugify, ukEndOfDay } from '../site.js';
+import { PALETTE, siteData, slugify, ukEndOfDay } from '../site.js';
 import { fillGap, findGaps, postProblems, slugFormatProblem } from '../../lib/post-checks.mjs';
 import { changedNotes } from '../../lib/notes-changes.mjs';
 import { TITLE_LIMIT } from '../../lib/private-notes.mjs';
-import { imageName, prepareImage, uploadImage } from '../editor/images.js';
+import { imageName, prepareImage, screenshotCover, uploadImage } from '../editor/images.js';
 import { scrollSync } from '../editor/scroll-sync.js';
 import MarkdownEditor from '../editor/MarkdownEditor.vue';
 import PreviewFrame from '../editor/PreviewFrame.vue';
@@ -23,6 +23,7 @@ import DiffDialog from '../editor/DiffDialog.vue';
 import AiNotes from '../editor/AiNotes.vue';
 import AskPanel from '../editor/AskPanel.vue';
 import ForYouPanel from '../editor/ForYouPanel.vue';
+import PitchesPanel from '../editor/PitchesPanel.vue';
 import ModelPicker from '../editor/ModelPicker.vue';
 import PublishDialog from '../editor/PublishDialog.vue';
 import Dialog from '../Dialog.vue';
@@ -36,7 +37,7 @@ const FIELDS = ['title', 'slug', 'slugTouched', 'description', 'category', 'tags
 const BACKUP = `kv-admin-draft-${props.id}`;
 
 const post = reactive({ title: '', slug: '', slugTouched: false, description: '', category: '', tags: [], cover: null, coverAlt: '', share: {}, notes: '', body: '', questions: [] });
-const meta = reactive({ status: 'draft', source: 'by-hand', version: 0, updated: null, liveSlug: null, repoSlug: null, publishedVersion: null, scheduledFor: null, job: null, repoChanged: false, ask: null, notesSeen: null, maxWords: null });
+const meta = reactive({ status: 'draft', source: 'by-hand', version: 0, updated: null, liveSlug: null, repoSlug: null, publishedVersion: null, scheduledFor: null, job: null, repoChanged: false, ask: null, notesSeen: null, maxWords: null, ai: null, pitches: [], thread: [], coverScenes: [] });
 const loaded = ref(false);
 const loadError = ref('');
 const site = ref(null);
@@ -76,7 +77,6 @@ const AI_KINDS = new Set(['generate', 'revise', 'cover']);
 const preview = ref(null);
 const selection = ref(null);
 const noteDraft = ref(null);
-const reviseMode = ref(false);
 const diff = ref(null);
 const aiRefresh = ref(0);
 const coverChoice = ref({});
@@ -116,9 +116,14 @@ watch(reviseRequest, (text) => {
 });
 const reviseLearn = ref(true);
 const reviseChoice = ref({});
-// A revision also sends what Keith changed in the notes for the AI since a run last read them.
-// The API works out exactly what; a post drafted before that was kept counts all its notes here.
+// A touch-up changes what he asked for; a rewrite starts again from the brief
+const reviseScope = ref('touchup');
+// A revision also sends what Keith changed in the brief since a run last read it. The API
+// works out exactly what; a post drafted before that was kept counts all of its brief here.
 const notesChanged = computed(() => changedNotes(meta.notesSeen ?? '', post.notes).length > 0);
+// Once the AI has drafted the post, the brief is what it was written from: it opens for
+// editing only when Keith asks, since changing it is a reason to rewrite
+const briefEditing = ref(false);
 
 const fields = () => JSON.stringify(Object.fromEntries(FIELDS.map((key) => [key, post[key]])));
 
@@ -146,6 +151,12 @@ function applyStatus(data) {
     notesSeen: data.notesSeen ?? null,
     // Set by the AI on a post that follows Keith's own list of points, and kept if a reply lacks it
     maxWords: data.maxWords ?? meta.maxWords,
+    // Which runs wrote the post, the cards beside it, what Keith has asked of it so far and
+    // the scenes the writer proposed for its cover
+    ai: data.ai ?? null,
+    pitches: data.pitches ?? [],
+    thread: data.thread ?? [],
+    coverScenes: data.coverScenes ?? [],
   });
 }
 
@@ -364,7 +375,8 @@ async function addImages(files) {
     try {
       const { blob, extension } = await prepareImage(file);
       const name = await uploadImage(props.id, blob, imageName(file, extension));
-      images.value = [...images.value, { name }];
+      // Shown from this device's copy until the page next loads, so it can become the cover
+      images.value = [...images.value, { name, url: URL.createObjectURL(blob) }];
       editor.value.insertImage(name);
     } catch (error) {
       busy.value = `That image didn't upload: ${error.message}`;
@@ -375,18 +387,47 @@ async function addImages(files) {
   renderPreview();
 }
 
+async function putCover(blob, extension) {
+  const name = await uploadImage(props.id, blob, `cover.${extension}`);
+  if (localCover.value) URL.revokeObjectURL(localCover.value);
+  localCover.value = URL.createObjectURL(blob);
+  images.value = [...images.value.filter((image) => image.name !== name), { name }];
+  post.cover = name;
+}
+
 async function setCover(file) {
   busy.value = 'Uploading the cover';
   try {
     const { blob, extension } = await prepareImage(file);
-    const name = await uploadImage(props.id, blob, `cover.${extension}`);
-    if (localCover.value) URL.revokeObjectURL(localCover.value);
-    localCover.value = URL.createObjectURL(blob);
-    images.value = [...images.value.filter((image) => image.name !== name), { name }];
-    post.cover = name;
+    await putCover(blob, extension);
     busy.value = '';
   } catch (error) {
     busy.value = `The cover didn't upload: ${error.message}`;
+  }
+}
+
+// The post's own images, which can stand as its cover: a showcase's cover is a real screenshot
+const shots = computed(() => images.value.filter((image) => image.url && image.name !== post.cover && post.body.includes(`./${image.name}`)));
+
+/** Makes the cover from one of the post's images, on the blog's ground, in the browser. */
+async function imageCover(name) {
+  const image = images.value.find((item) => item.name === name);
+  if (!image?.url) return;
+  busy.value = 'Making the cover';
+  actionError.value = '';
+  try {
+    const response = await fetch(image.url);
+    if (!response.ok) throw new Error(`the image didn't load (${response.status})`);
+    const colour = site.value?.categories.find((category) => category.id === post.category)?.color;
+    const { blob, extension } = await screenshotCover(await response.blob(), PALETTE[colour] ?? PALETTE.green);
+    await putCover(blob, extension);
+    // The image's own alt text describes the cover too
+    const alt = post.body.split(`](./${name})`)[0].split('![').at(-1);
+    if (post.body.includes(`](./${name})`) && alt.trim() && !alt.includes('\n')) post.coverAlt = alt.trim();
+  } catch (error) {
+    actionError.value = `The cover wasn't made: ${error.message}`;
+  } finally {
+    busy.value = '';
   }
 }
 
@@ -485,17 +526,38 @@ const unpin = () => act(() => api(`/posts/${props.id}/pin`, { method: 'DELETE' }
 const cancelSchedule = () => act(() => api(`/posts/${props.id}/schedule`, { method: 'DELETE' }));
 const generate = (choice) => act(() => api(`/posts/${props.id}/generate`, { method: 'POST', body: choice }));
 const newCover = () => act(() => api(`/posts/${props.id}/cover`, { method: 'POST', body: { ...coverChoice.value, instruction: coverInstruction.value, overrideStyle: coverOverride.value && !!coverInstruction.value.trim() } }));
+/** Draws one of the scenes the writer proposed with the draft. */
+const sceneCover = (index) => act(() => api(`/posts/${props.id}/cover`, { method: 'POST', body: { ...coverChoice.value, scene: index } }));
 
-async function revise({ request, learn, choice }) {
-  await act(() => api(`/posts/${props.id}/revise`, { method: 'POST', body: { highlights: highlights.value, request, learn, ...choice } }));
+async function revise({ request, learn, choice, scope = 'touchup' }) {
+  await act(() => api(`/posts/${props.id}/revise`, { method: 'POST', body: { highlights: highlights.value, request, learn, scope, ...choice } }));
 }
 
+/** The brief changed, so the post starts again from it. */
+async function rewriteFromBrief() {
+  await revise({ request: reviseRequest.value, learn: reviseLearn.value, choice: reviseChoice.value, scope: 'rewrite' });
+  if (!actionError.value) briefEditing.value = false;
+}
+
+// ---- the cards beside the draft --------------------------------------------------------
+// The pitches the run didn't write, or the other angles Keith's topic could have taken
+const openPitches = computed(() => meta.pitches.filter((card) => card.state === 'open').length);
+
+/** Has a card written instead, keeps it for later, or asks for a fresh batch. */
+const pitchAction = (action, id = null) =>
+  act(async () => {
+    const result = await api(`/posts/${props.id}/pitches`, { method: 'POST', body: { action, id } });
+    if (result.pitches) meta.pitches = result.pitches;
+    return result;
+  });
+
 // ---- for you ---------------------------------------------------------------------------
-// The gaps the AI left for Keith's words, and its questions (docs/blog-admin-plan.md, stage 9)
+// The gaps the AI left for Keith's words (docs/blog-admin-plan.md, stage 9). Its questions
+// are answered in the Revise panel, with everything else he tells it
 const gaps = computed(() => findGaps(post.body));
 const openQuestions = computed(() => post.questions.filter((question) => !question.answer.trim() && !question.left));
-const forYouCount = computed(() => gaps.value.length + openQuestions.value.length);
-const forYouShown = computed(() => gaps.value.length > 0 || post.questions.length > 0);
+// What the Revise panel is holding for the next revision
+const reviseCount = computed(() => highlights.value.length + openQuestions.value.length);
 
 /** Puts Keith's words in place of a gap, exactly as he typed them. */
 function fillIn({ gap, text }) {
@@ -506,8 +568,6 @@ function fillIn({ gap, text }) {
   }
   post.body = body;
 }
-
-const answersRevision = ({ choice }) => revise({ request: reviseRequest.value, learn: reviseLearn.value, choice });
 
 /** Keith's angle and answers for a run that stopped to ask, which start the writing. */
 async function answerAsk({ answers, choice }) {
@@ -543,17 +603,16 @@ async function cancelAi(job) {
   }
 }
 
+/** Opens a side panel, whichever layout is showing. */
+function go(name) {
+  if (phone.value) pane.value = name;
+  else panel.value = name;
+}
+
 function aiButton() {
   actionError.value = '';
-  if (hasText.value) {
-    reviseMode.value = !reviseMode.value;
-    if (reviseMode.value) {
-      if (phone.value) pane.value = 'revise';
-      else panel.value = 'revise';
-    }
-  } else {
-    dialog.value = 'generate';
-  }
+  if (hasText.value) go('revise');
+  else dialog.value = 'generate';
 }
 
 /** A selection in the preview becomes a note for the next revision. */
@@ -567,7 +626,7 @@ function saveNote() {
   if (!noteDraft.value.note.trim()) return;
   highlights.value = [...highlights.value, { quote: noteDraft.value.quote, note: noteDraft.value.note.trim() }];
   noteDraft.value = null;
-  reviseMode.value = true;
+  // On a phone the preview stays, for the next note: the Revise tab counts them
   if (!phone.value) panel.value = 'revise';
 }
 
@@ -596,7 +655,12 @@ async function jobFinished(job) {
     renderPreview();
     aiRefresh.value += 1;
     history.value?.load();
-    if (forYouCount.value && !phone.value && job.status === 'done') panel.value = 'foryou';
+    briefEditing.value = false;
+    if (job.status === 'done' && !phone.value) {
+      if (job.outcome === 'pitches') panel.value = 'pitches';
+      else if (gaps.value.length) panel.value = 'foryou';
+      else if (openQuestions.value.length && job.kind !== 'cover') panel.value = 'revise';
+    }
   } else if (data) {
     applyStatus(data);
   }
@@ -605,7 +669,7 @@ async function jobFinished(job) {
     if (before) diff.value = { before: before.post.body, after: post.body, changes: job.changes ?? [], lessons: job.lessons ?? [], problems: job.problems ?? [], beforeId: job.beforeId };
     highlights.value = [];
     reviseRequest.value = '';
-    reviseMode.value = false;
+    reviseScope.value = 'touchup';
   }
   if (job.status === 'done' && job.kind === 'pin') pinned.value = (await api('/settings').catch(() => ({}))).pin ?? pinned.value;
   if (job.status === 'done' && job.kind === 'delete') router.push('/');
@@ -658,7 +722,10 @@ onMounted(async () => {
       else leftover.value = backup;
     }
     loaded.value = true;
-    if (forYouCount.value && !phone.value) panel.value = 'foryou';
+    if (!phone.value) {
+      if (gaps.value.length) panel.value = 'foryou';
+      else if (openQuestions.value.length) panel.value = 'revise';
+    }
     // Draft now on an idea opens the post ready to generate
     if (route.query.generate) {
       router.replace(`/posts/${props.id}`);
@@ -684,8 +751,9 @@ onBeforeUnmount(() => {
 const panes = computed(() => [
   ['write', 'Write'],
   ['preview', 'Preview'],
-  ...(forYouShown.value ? [['foryou', forYouCount.value ? `For you (${forYouCount.value})` : 'For you']] : []),
-  ...(reviseMode.value ? [['revise', `Revise${highlights.value.length ? ` (${highlights.value.length})` : ''}`]] : []),
+  ...(gaps.value.length ? [['foryou', `For you (${gaps.value.length})`]] : []),
+  ...(hasText.value ? [['revise', `Revise${reviseCount.value ? ` (${reviseCount.value})` : ''}`]] : []),
+  ...(meta.pitches.length ? [['pitches', `${meta.pitches.some((card) => card.kind === 'angle') ? 'Angles' : 'Pitches'}${openPitches.value ? ` (${openPitches.value})` : ''}`]] : []),
   ['details', 'Details'],
   ['checks', checked.value.length ? `Checks (${checked.value.length})` : 'Checks'],
   ['ai', 'AI notes'],
@@ -693,6 +761,13 @@ const panes = computed(() => [
 ]);
 const panels = computed(() => panes.value.slice(2));
 const showPanel = (name) => (phone.value ? pane.value === name : panel.value === name);
+// A panel that has gone (the last gap filled, say) hands over to Details
+watch(panes, (list) => {
+  if (!list.some(([name]) => name === panel.value)) panel.value = 'details';
+  if (!list.some(([name]) => name === pane.value)) pane.value = 'details';
+});
+// The AI wrote this post, so its brief is what it was written from
+const drafted = computed(() => !!meta.ai?.brief && hasText.value);
 
 function goToProblem(line) {
   if (phone.value) pane.value = 'write';
@@ -712,7 +787,7 @@ function goToProblem(line) {
       <span class="chip" :style="chip.style">{{ chip.label }}</span>
       <span class="state" :class="saveState" role="status">{{ loaded ? saveLabel : 'Loading' }}</span>
       <span class="grow"></span>
-      <button v-if="!asking" type="button" class="btn ai" :class="{ on: reviseMode }" :disabled="locked || jobActive" @click="aiButton">
+      <button v-if="!asking" type="button" class="btn ai" :class="{ on: hasText && showPanel('revise') }" :disabled="locked || jobActive" @click="aiButton">
         <Icon name="sparkles" /><span class="wide">{{ aiActive ? 'Working' : hasText ? 'Revise' : 'Generate' }}</span>
       </button>
       <button v-if="meta.liveSlug" type="button" class="btn btn-go" :disabled="!changed || jobActive || meta.status === 'bin'" :title="changed ? '' : 'No changes since it went live'" @click="open('publish')">
@@ -783,9 +858,26 @@ function goToProblem(line) {
       <section v-show="!phone || pane === 'write' || pane === 'preview'" class="work">
         <div v-show="!phone || pane === 'write'" class="writing">
           <input v-model="post.title" class="title hd" placeholder="Title" aria-label="Title" :readonly="locked" />
-          <details class="card notes">
-            <summary><Icon name="sparkles" />Notes for the AI <span class="muted">{{ post.notes.trim() ? '' : '· optional' }}</span></summary>
-            <textarea v-model="post.notes" class="inp" rows="3" placeholder="What you want written, or facts from your own experience. Never published." :readonly="locked"></textarea>
+          <details class="card notes" :open="briefEditing || undefined">
+            <summary>
+              <Icon name="sparkles" />{{ drafted ? 'Original brief' : 'Brief' }}
+              <span class="muted">{{ post.notes.trim() ? '' : drafted ? '· none, the AI chose the topic' : '· optional' }}</span>
+            </summary>
+            <textarea
+              v-model="post.notes"
+              class="inp"
+              rows="3"
+              placeholder="What you want written, what you think about it, and facts from your own experience. Never published."
+              :readonly="locked || (drafted && !briefEditing)"
+            ></textarea>
+            <div v-if="drafted && !locked" class="brief-actions">
+              <button v-if="!briefEditing" type="button" class="btn small" @click="briefEditing = true"><Icon name="pen" />Edit brief and rewrite</button>
+              <template v-else>
+                <button type="button" class="btn small btn-ai" :disabled="acting || jobActive" @click="rewriteFromBrief"><Icon name="sparkles" />Rewrite from this brief</button>
+                <button type="button" class="btn small" @click="briefEditing = false">Done</button>
+                <span class="muted">Starts the post again from the brief. The old draft stays in History.</span>
+              </template>
+            </div>
           </details>
           <div class="card pane-card">
             <MarkdownEditor ref="editor" v-model="post.body" :problems="checked" :busy="busy" :read-only="locked" @files="addImages" @scroll="scrolled('editor')" />
@@ -798,6 +890,7 @@ function goToProblem(line) {
             :html="html"
             :title="post.title"
             :marks="highlights.map((item) => item.quote)"
+            :tap="phone && hasText && !locked"
             @selection="selection = $event"
             @scroll="scrolled('preview')"
             @rendered="rendered"
@@ -812,33 +905,46 @@ function goToProblem(line) {
         <RevisePanel
           v-if="showPanel('revise')"
           v-model:request="reviseRequest"
+          v-model:scope="reviseScope"
           v-model:learn="reviseLearn"
           v-model:choice="reviseChoice"
+          v-model:questions="post.questions"
           :highlights="highlights"
-          :notes-changed="notesChanged"
+          :thread="meta.thread"
+          :brief-changed="notesChanged"
+          :phone="phone"
+          :locked="locked"
           :busy="acting || jobActive"
           :error="dialog ? '' : actionError"
           @remove="highlights.splice($event, 1)"
           @revise="revise"
-          @close="reviseMode = false; panel = 'details'; pane = 'preview'"
         />
-        <fieldset v-if="showPanel('details') && loaded" class="plain" :disabled="locked">
-          <DetailsPanel :post="post" :categories="site?.categories ?? []" :cover-url="coverUrl" :busy="!!busy" @cover="setCover" @remove-cover="post.cover = null" @regenerate="open('cover')" />
-        </fieldset>
-        <ForYouPanel
-          v-if="showPanel('foryou')"
-          v-model:questions="post.questions"
-          v-model:choice="reviseChoice"
-          :body="post.body"
+        <PitchesPanel
+          v-if="showPanel('pitches')"
+          :pitches="meta.pitches"
           :locked="locked"
           :busy="acting || jobActive"
           :error="dialog ? '' : actionError"
-          :notes="highlights.length"
-          :notes-changed="notesChanged"
-          @fill="fillIn"
-          @go="goToProblem"
-          @revise="answersRevision"
+          @write="pitchAction('write', $event)"
+          @later="pitchAction('later', $event)"
+          @fresh="pitchAction('fresh')"
         />
+        <fieldset v-if="showPanel('details') && loaded" class="plain" :disabled="locked">
+          <DetailsPanel
+            :post="post"
+            :categories="site?.categories ?? []"
+            :cover-url="coverUrl"
+            :busy="!!busy || acting || jobActive"
+            :scenes="meta.coverScenes"
+            :shots="shots"
+            @cover="setCover"
+            @remove-cover="post.cover = null"
+            @regenerate="open('cover')"
+            @scene="sceneCover"
+            @image-cover="imageCover"
+          />
+        </fieldset>
+        <ForYouPanel v-if="showPanel('foryou')" :body="post.body" :locked="locked" @fill="fillIn" @go="goToProblem" />
         <AiNotes v-if="showPanel('ai')" :post-id="id" :refresh="aiRefresh" />
         <ChecksPanel v-if="showPanel('checks')" :problems="checked" :gaps="gaps" @go="goToProblem" />
         <HistoryPanel v-if="showPanel('history')" ref="history" :post-id="id" @restore="restore" />
@@ -886,7 +992,7 @@ function goToProblem(line) {
       <Icon name="pen" />Add a note
     </button>
     <div v-if="selection && !locked && hasText && phone" class="note-bar">
-      <span class="muted">Text selected in the preview</span>
+      <span class="muted">Passage chosen in the preview</span>
       <button type="button" class="btn btn-ai" @click="startNote"><Icon name="pen" />Add a note</button>
     </div>
     <Dialog v-if="noteDraft" title="Note on this passage" @close="noteDraft = null">
@@ -1231,6 +1337,25 @@ function goToProblem(line) {
 .notes textarea {
   margin-bottom: 12px;
   resize: vertical;
+}
+
+.notes textarea:read-only {
+  color: var(--secondary);
+}
+
+.brief-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  align-items: center;
+  margin: -2px 0 12px;
+  font-size: 13px;
+}
+
+.btn.small {
+  min-height: 36px;
+  padding: 0 12px;
+  font-size: 14px;
 }
 
 .pane-card {

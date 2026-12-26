@@ -1,7 +1,7 @@
 // The admin's table and bucket, for the jobs that run on GitHub Actions (site-job.mjs and
 // ai-job.mjs). The keys are described in infrastructure/blog-admin/lambda/api/store.mjs.
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, GetCommand, PutCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
+import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { GetObjectCommand, ListObjectsV2Command, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 
 export const { TABLE, BUCKET, JOB, RUN_URL } = process.env;
@@ -15,6 +15,35 @@ export async function getItem(key) {
 }
 
 export const putItem = (item) => db.send(new PutCommand({ TableName: TABLE, Item: item }));
+
+/**
+ * The items under a partition key, with only the attributes named in `fields`. With `until`,
+ * newest sort key first, stopping at the first item it accepts, which is all it returns.
+ */
+export async function queryItems(pk, fields, { until = null } = {}) {
+  const names = Object.fromEntries(fields.map((field, index) => [`#f${index}`, field]));
+  const items = [];
+  let start;
+  do {
+    const page = await db.send(
+      new QueryCommand({
+        TableName: TABLE,
+        KeyConditionExpression: 'pk = :pk',
+        ExpressionAttributeValues: { ':pk': pk },
+        ProjectionExpression: Object.keys(names).join(', '),
+        ExpressionAttributeNames: names,
+        ScanIndexForward: !until,
+        ExclusiveStartKey: start,
+      }),
+    );
+    for (const item of page.Items ?? []) {
+      if (until && until(item)) return [item];
+      if (!until) items.push(item);
+    }
+    start = page.LastEvaluatedKey;
+  } while (start);
+  return items;
+}
 
 /**
  * Sets fields on an item and deletes the attributes in `remove`. With `expected`, only if the

@@ -11,7 +11,13 @@
 //   punching     below the bar, the writer gets the reader's notes and one go at fixing it
 //   factchecking facts only: a wrong one is corrected in place, a doubtful one is flagged for Keith
 //
+// If the job's own pick is still below the bar after its punch-up, the runner-up gets the
+// same treatment and the better of the two is kept. Keith can also have any other pitch
+// written instead, from its card in the admin: that run skips the pitching.
+//
 // A revision is one stage, on the same writer: the post, Keith's feedback and the same checks.
+// A touch-up changes what he asked for. A rewrite starts again from his notes, and gets the
+// bus test and a punch-up, as a first draft does.
 
 import { MAX_WORDS } from '../../src/lib/post-checks.mjs';
 import { buildSite, checkPost, checkSlug, formRules, shingles } from './checks.mjs';
@@ -29,8 +35,10 @@ const RESEARCH_SEARCHES = 10;
 const CHECK_SEARCHES = 8;
 // How far back the digest of Keith's commits and releases goes
 const ACTIVITY_DAYS = 28;
-// The blog's mix: this many posts that aren't about Keith's own work for each one that is
-const TAKES_PER_COMMIT_POST = 2;
+// The blog's mix: this many posts that aren't about Keith's own work for each one that is.
+// Keith can change it on the admin's Weekly page.
+export const TAKES_PER_OWN = 2;
+export const TAKES_PER_OWN_RANGE = [1, 4];
 const SOURCE_FILES = 4;
 // How far past its kind's word range a revision may run, since Keith may have asked for more
 const REVISION_SLACK = 400;
@@ -41,6 +49,10 @@ export function revisionLimit({ form = null, maxWords = 0 } = {}) {
   const kind = prompts.FORMS[form];
   return kind ? Math.min(kind.words[1] + REVISION_SLACK, MAX_WORDS) : MAX_WORDS;
 }
+
+// The note in the private repository's notes/ that records what Keith did with pitches
+// (infrastructure/blog-admin/lambda/api/ai.mjs writes it)
+export const PICKS_NOTE = 'pitch-picks.md';
 
 const DASH = /[\u2013\u2014]/;
 const clean = (result) => !result.problems.length && !result.leaks.length;
@@ -97,20 +109,28 @@ export function earlierPitches(briefs, runs = 6) {
  * Which pitch gets written: the best-ranked one the mix allows. Never two posts about Keith's
  * own work running, and one of those is due once the last few weren't. Left to its ranking
  * alone, a model handed a digest of commits picks a commit most weeks.
- * @returns {{ index: number, why: string }}
+ * @param {object[]} pitches best first
+ * @param {{ fromCommits: boolean }[]} history the earlier picks, newest first
+ * @param {{ takesPerOwn?: number, exclude?: Set<number> }} options how many posts that aren't
+ *   about his own work for each one that is, and pitches that are out of the running
+ * @returns {{ index: number, why: string } | null} null when every pitch is excluded
  */
-export function pickPitch(pitches, history) {
-  const recent = history.slice(0, TAKES_PER_COMMIT_POST);
-  const due = recent.length === TAKES_PER_COMMIT_POST && recent.every((post) => !post.fromCommits);
+export function pickPitch(pitches, history, { takesPerOwn = TAKES_PER_OWN, exclude = new Set() } = {}) {
+  const open = pitches.map((_, index) => index).filter((index) => !exclude.has(index));
+  if (!open.length) return null;
+  const recent = history.slice(0, takesPerOwn);
+  const due = recent.length === takesPerOwn && recent.every((post) => !post.fromCommits);
   const want = !history.length ? null : history[0].fromCommits ? false : due;
-  const found = want === null ? 0 : pitches.findIndex((pitch) => !!pitch.from_commits === want);
-  const index = Math.max(found, 0);
-  const rank = index === 0 ? 'the pitch ranked first' : `ranked ${index + 1} of ${pitches.length}`;
-  if (want === null) return { index, why: 'It was ranked first, and no earlier pick is on record to balance it against.' };
-  if (found === -1) return { index, why: `It was ranked first. The mix wanted a post ${want ? "from Keith's own work" : "that isn't about his own work"}, but no pitch was one.` };
-  if (want) return { index, why: `The last ${TAKES_PER_COMMIT_POST} posts the AI chose weren't about Keith's own work, so this one is: ${rank}, and the best from his commits.` };
+  const found = want === null ? open[0] : (open.find((index) => !!pitches[index].from_commits === want) ?? -1);
+  const index = found === -1 ? open[0] : found;
+  const first = index === open[0] ? (exclude.size ? 'the best of the pitches left' : 'the pitch ranked first') : null;
+  const rank = first ?? `ranked ${index + 1} of ${pitches.length}`;
+  const sentence = `${rank[0].toUpperCase()}${rank.slice(1)}`;
+  if (want === null) return { index, why: `It was ${rank}, and no earlier pick is on record to balance it against.` };
+  if (found === -1) return { index, why: `It was ${rank}. The mix wanted a post ${want ? "from Keith's own work" : "that isn't about his own work"}, but no pitch was one.` };
+  if (want) return { index, why: `The last ${takesPerOwn === 1 ? 'post' : `${takesPerOwn} posts`} the AI chose ${takesPerOwn === 1 ? "wasn't" : "weren't"} about Keith's own work, so this one is: ${rank}, and the best from his commits.` };
   if (history[0].fromCommits) return { index, why: `The last post the AI chose was about Keith's own work, so this one isn't: ${rank}, and the best from the web.` };
-  return { index, why: `${rank[0].toUpperCase()}${rank.slice(1)}, and the best that isn't about Keith's own work. A post from his commits is due after ${TAKES_PER_COMMIT_POST} that aren't.` };
+  return { index, why: `${sentence}, and the best that isn't about Keith's own work. A post from his commits is due after ${takesPerOwn} that ${takesPerOwn === 1 ? "isn't" : "aren't"}.` };
 }
 
 // ---- the fact check's corrections ------------------------------------------------------
@@ -151,10 +171,13 @@ export function applyCorrections(post, corrections) {
  *   savePost(post), discardPost(): put a post where the build can check it, and take it away.
  *   useImages(images): told which screenshots were fetched, before the post is written.
  *   build: false to skip the site build (a dry run).
+ *   takesPerOwn: the blog's mix, when Keith has set it (TAKES_PER_OWN otherwise).
  */
 export function createPipeline(context) {
   const { models, effort, instructions, samples, notes, briefs, today, siteGuide, projects, categories, categoryIds, catalogue, site, siteDir, drafts = [], github } = context;
-  const { stage = async () => {}, savePost = () => {}, discardPost = () => {}, useImages = () => {}, build = true } = context;
+  const { stage = async () => {}, savePost = () => {}, discardPost = () => {}, useImages = () => {}, build = true, takesPerOwn = TAKES_PER_OWN } = context;
+  // What Keith did with earlier pitches is for the ideas desk alone
+  const researchNotes = notes.filter((doc) => doc.name !== PICKS_NOTE);
 
   /** Moves the run on a stage: the models' reasoning is filed under its label from here. */
   async function enter(name, label) {
@@ -215,7 +238,7 @@ export function createPipeline(context) {
         tools: [...github.definitions, prompts.researchTool(categoryIds, prompts.researchDecisions(mode))],
         webSearch: RESEARCH_SEARCHES,
       }),
-      content: prompts.researchInput({ today, catalogue, categories, notes, topic, roughDraft, pitch: pitchText, earlier }),
+      content: prompts.researchInput({ today, catalogue, categories, notes: researchNotes, topic, roughDraft, pitch: pitchText, earlier }),
       submit: 'submit_research',
       run: runTool,
       maxToolCalls,
@@ -295,27 +318,18 @@ export function createPipeline(context) {
   }
 
   /**
-   * @param {{ topic: string, roughDraft: string, mode: { requested: boolean, canAsk: boolean, resumed: boolean, aiChooses: boolean }, earlier?: object | null }} run
-   * @returns {Promise<object>} `outcome` is "ask" (the research needs Keith's angle first),
-   *   "failed" (no usable draft: `reason` says why) or "draft", with the post, what the
-   *   checks still say, the bus test, the fact check and notes for Keith.
+   * Research, one writing pass and the bus test for one post, with a punch-up if the reader
+   * wasn't held. Stops short of the fact check, so a run that tries a second post pays for
+   * one.
    */
-  async function generate({ topic, roughDraft, mode, earlier = null }) {
-    let pitched = null;
-    if (!mode.requested) {
-      const { pitches, whyFirst } = await pitch();
-      const choice = pickPitch(pitches, pitchHistory(briefs));
-      pitched = { pitches, whyFirst: choice.index === 0 ? whyFirst : '', ...choice };
-      console.log(`Pitches:\n${pitches.map((item, index) => `  ${index === choice.index ? '>' : ' '} ${index + 1}. ${item.title} (${item.form}${item.from_commits ? ', from commits' : ''})`).join('\n')}`);
-      console.log(`Picked: ${choice.why}`);
-    }
+  async function draft({ topic, roughDraft, mode, earlier = null, pitched = null }) {
     const pitchText = pitched ? prompts.pitchAsTopic(pitched.pitches[pitched.index]) : null;
-
     const found = await research({ topic, roughDraft, pitchText, mode, earlier });
     const brief = briefOf(found, pitched);
-    if (found.decision === 'ask' && found.ask?.angles?.length) return { outcome: 'ask', brief };
+    // A bare topic of Keith's: the first angle is the take, and he is offered the others
+    const angles = found.decision === 'ask' ? (found.ask?.angles ?? []) : [];
 
-    console.log(`Researched: ${found.working_title} (${found.form}, ${found.facts?.length ?? 0} facts, ${found.source_files?.length ?? 0} files, ${found.images?.length ?? 0} images)`);
+    console.log(`Researched: ${found.working_title} (${found.form}, ${found.facts?.length ?? 0} facts, ${found.source_files?.length ?? 0} files, ${found.images?.length ?? 0} images${angles.length ? `, ${angles.length} angles` : ''})`);
     const sources = await readSources(found);
     const fetched = await prepareImages(found.images ?? [], github);
     useImages(fetched.images);
@@ -349,7 +363,7 @@ export function createPipeline(context) {
       content: prompts.writingInput({ today, catalogue, categories, projects, samples, notes: topic, images: fetched.images, research: found, sources, roughDraft, pitch: pitchText }),
     });
     let attempts = first.attempts;
-    const result = { brief, form: found.form, limit, imageNotes: fetched.notes, images: fetched.images, reviews: [], punchedUp: false, facts: null, notes: [] };
+    const result = { brief, angles, form: found.form, limit, imageNotes: fetched.notes, images: fetched.images, reviews: [], punchedUp: false, facts: null, notes: [], found, sources, topic, check: loop.check, passed: false };
 
     if (!clean(first)) {
       const unreadable = !first.post.title.trim() || !first.post.body.trim();
@@ -388,6 +402,14 @@ export function createPipeline(context) {
         result.notes.push(clean(second) ? 'The punch-up scored lower with the reader than the first draft, so the first draft stands.' : "The punch-up couldn't pass the checks, so the first draft stands.");
       }
     }
+    return { ...result, outcome: 'draft', post, problems: [], attempts, passed: true };
+  }
+
+  /** The fact check, on the draft that is being kept. */
+  async function finish(run) {
+    const { found, sources, topic, check, passed, ...result } = run;
+    if (run.outcome !== 'draft' || !passed) return result;
+    let { post } = run;
     const last = result.reviews.at(-1);
     if (last?.better_title?.trim() && last.better_title.trim() !== post.title) result.notes.push(`The bus test's reader preferred this title: ${last.better_title.trim()}`);
 
@@ -400,7 +422,7 @@ export function createPipeline(context) {
       let applied = fixed.applied;
       if (applied.length) {
         // A correction must leave the post passing everything it passed before
-        const problems = loop.check(fixed.post);
+        const problems = check(fixed.post);
         savePost(fixed.post);
         const failure = problems[0] ?? (build ? buildSite(siteDir) : null);
         if (failure) {
@@ -414,8 +436,55 @@ export function createPipeline(context) {
       result.facts = { claims: checked.claims_checked ?? 0, applied, unplaced: fixed.unplaced, flags: checked.flags ?? [] };
       console.log(`Fact check: ${result.facts.claims} claims, ${applied.length} corrected, ${fixed.unplaced.length} to correct by hand, ${result.facts.flags.length} flagged`);
     }
+    return { ...result, post };
+  }
 
-    return { ...result, outcome: 'draft', post, problems: [], attempts };
+  /**
+   * @param {{ topic: string, roughDraft: string, mode: { requested: boolean, canAsk: boolean, resumed: boolean, aiChooses: boolean }, earlier?: object | null, chosen?: { pitches: object[], index: number } | null }} run
+   *   `chosen` is a pitch Keith picked from an earlier run's cards: it is written without
+   *   pitching again.
+   * @returns {Promise<object>} `outcome` is "failed" (no usable draft: `reason` says why) or
+   *   "draft", with the post, what the checks still say, the bus test, the fact check and
+   *   notes for Keith. `angles` holds the takes a bare topic of his could have had, the one
+   *   written first.
+   */
+  async function generate({ topic, roughDraft, mode, earlier = null, chosen = null }) {
+    let pitched = null;
+    const history = pitchHistory(briefs);
+    if (chosen) {
+      pitched = { pitches: chosen.pitches, index: chosen.index, why: 'Keith picked this pitch from the cards beside an earlier draft.', whyFirst: '', byKeith: true };
+    } else if (!mode.requested) {
+      const { pitches, whyFirst } = await pitch();
+      const choice = pickPitch(pitches, history, { takesPerOwn });
+      pitched = { pitches, whyFirst: choice.index === 0 ? whyFirst : '', ...choice };
+      console.log(`Pitches:\n${pitches.map((item, index) => `  ${index === choice.index ? '>' : ' '} ${index + 1}. ${item.title} (${item.form}${item.from_commits ? ', from commits' : ''})`).join('\n')}`);
+      console.log(`Picked: ${choice.why}`);
+    }
+
+    let run = await draft({ topic, roughDraft, mode, earlier, pitched });
+
+    // The job's own pick, still below the bar after its punch-up: the runner-up gets a go
+    const reader = run.reviews.at(-1);
+    if (pitched && !pitched.byKeith && run.outcome === 'draft' && run.passed && reader && prompts.belowBar(reader)) {
+      const next = pickPitch(pitched.pitches, history, { takesPerOwn, exclude: new Set([pitched.index]) });
+      if (next) {
+        const firstTitle = pitched.pitches[pitched.index].title;
+        const nextTitle = pitched.pitches[next.index].title;
+        console.log(`"${firstTitle}" is still below the bar. Trying the runner-up: ${nextTitle}`);
+        const why = `The first pick, "${firstTitle}", didn't hold the bus test's reader even after a punch-up, so the runner-up was written.`;
+        const second = await draft({ topic, roughDraft, mode, earlier, pitched: { ...pitched, ...next, why: `${why} ${next.why}`, whyFirst: '' } });
+        const better = second.outcome === 'draft' && second.passed && second.reviews.at(-1) && total(second.reviews.at(-1)) > total(reader);
+        if (better) {
+          run = { ...second, attempts: run.attempts + second.attempts, notes: [...second.notes, why] };
+        } else {
+          // Back to the first draft, and to its screenshots
+          useImages(run.images);
+          savePost(run.post);
+          run = { ...run, attempts: run.attempts + second.attempts, notes: [...run.notes, `The runner-up, "${nextTitle}", was written too, since this draft scored low with the bus test's reader. It did no better, so this one stands.`] };
+        }
+      }
+    }
+    return finish(run);
   }
 
   /**
@@ -427,25 +496,51 @@ export function createPipeline(context) {
    *   facts: the take and the facts from the run that wrote the post, for the writer.
    *   reasons: why that run chose the topic, which a post must never repeat.
    *   form, limit: the kind of post and the most words it may run to (revisionLimit).
+   *   scope: "touchup" changes what he asked for; "rewrite" starts again from his notes, and
+   *   gets the bus test and one punch-up. take: the post's take, for that reader.
+   *   thread: his earlier requests and what each changed, so a revision doesn't undo one.
    *   images: screenshots fetched for this revision. save(post), discard(): as savePost and discardPost.
-   * @returns the last attempt, as writeUntilClean returns it
+   * @returns the last attempt, as writeUntilClean returns it, with `reviews` and `punchedUp`
    */
-  function revise({ original, slug, notes: postNotes = '', feedback, openQuestions = [], facts = '', reasons = '', form = null, limit, images = [], save, discard }) {
-    console.log(`Revising on ${models.write}`);
-    return writeUntilClean({
+  async function revise({ original, slug, notes: postNotes = '', feedback, openQuestions = [], facts = '', reasons = '', form = null, limit, scope = 'touchup', take = '', thread = [], images = [], save, discard }) {
+    const rewrite = scope === 'rewrite';
+    console.log(`${rewrite ? 'Rewriting' : 'Revising'} on ${models.write}`);
+    const loop = {
       chat: createChat({ model: models.write, effort, system: prompts.writerInstructions({ instructions, siteGuide, revision: true }) }),
-      content: prompts.revisionInput({ today, catalogue, categories, projects, samples, notes: postNotes, images, research: facts, current: original, slug, feedback, openQuestions, form, limit }),
       revision: true,
       check: (post) => checkPost({ ...post, slug }, site, { maxWords: limit }),
       publicText: postPublicText,
       privateShingles: reasons ? shingles([...instructions, ...samples].map((doc) => doc.text).concat(reasons)) : privateShingles,
       // Keith's own post, notes and feedback can be repeated
-      publicShingles: shingles([siteGuide, projects, original, postNotes, facts, JSON.stringify(feedback)]),
+      publicShingles: shingles([siteGuide, projects, original, postNotes, facts, JSON.stringify(feedback), JSON.stringify(thread)]),
       save,
       discard,
       siteDir,
       build,
+    };
+    const first = await writeUntilClean({
+      ...loop,
+      content: prompts.revisionInput({ today, catalogue, categories, projects, samples, notes: postNotes, images, research: facts, current: original, slug, feedback, openQuestions, form, limit, scope, thread }),
     });
+    const result = { ...first, reviews: [], punchedUp: false };
+    if (!rewrite || !clean(first)) return result;
+
+    // A rewrite is a new draft, so it meets the same reader a first draft does
+    await enter('reviewing', 'Bus test');
+    const research = { form: prompts.FORMS[form] ? form : 'take', take };
+    const verdict = await review({ post: first.post, found: research, topic: postNotes, pitchText: null });
+    if (!verdict) return result;
+    result.reviews.push(verdict);
+    if (!prompts.needsPunchUp(verdict) || !verdict.notes?.length) return result;
+
+    await enter('punching', 'Punch-up');
+    const second = await writeUntilClean({ ...loop, content: prompts.punchUpRequest(verdict) });
+    const again = clean(second) ? await review({ post: second.post, found: research, topic: postNotes, pitchText: null }) : null;
+    if (clean(second) && (!again || total(again) >= total(verdict))) {
+      return { ...second, attempts: first.attempts + second.attempts, reviews: again ? [verdict, again] : [verdict], punchedUp: true };
+    }
+    save(first.post);
+    return { ...result, attempts: first.attempts + second.attempts };
   }
 
   return { generate, pitch, revise, runTool };

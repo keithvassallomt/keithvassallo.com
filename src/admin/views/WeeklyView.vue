@@ -1,6 +1,7 @@
 <script setup>
 // The weekly run: every Saturday at 09:00 UK time the AI drafts a post and leaves it in Posts.
-// On or off, skip the next one, queue a topic for it, choose its model, or run one now.
+// On or off, skip the next one, queue a topic for it, choose its model and the blog's mix,
+// or run one now.
 import { computed, onMounted, ref } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import { api } from '../api.js';
@@ -11,6 +12,8 @@ const data = ref(null);
 const models = ref([]);
 const topic = ref('');
 const model = ref('');
+// How many posts that aren't about Keith's own work the AI chooses for each one that is
+const mix = ref(2);
 const busy = ref(false);
 const message = ref('');
 const failed = ref(false);
@@ -22,6 +25,7 @@ function apply(result) {
   data.value = result;
   topic.value = result.settings.topic ?? '';
   model.value = result.settings.model ?? '';
+  mix.value = result.settings.takesPerOwn ?? 2;
 }
 
 onMounted(async () => {
@@ -122,10 +126,19 @@ const skipping = computed(() => !!data.value?.settings.skip);
               <option v-for="entry in models" :key="entry.id" :value="entry.id">{{ entry.id }}</option>
             </select>
           </label>
+          <label>
+            <span class="label">The mix, when the AI picks the topic</span>
+            <select v-model.number="mix" class="inp">
+              <option :value="1">One post about tech at large for each one about your own work</option>
+              <option :value="2">Two posts about tech at large for each one about your own work</option>
+              <option :value="3">Three posts about tech at large for each one about your own work</option>
+              <option :value="4">Four posts about tech at large for each one about your own work</option>
+            </select>
+          </label>
           <div class="buttons">
-            <button type="button" class="btn btn-go" :disabled="busy || (topic === (data.settings.topic ?? '') && model === (data.settings.model ?? ''))" @click="change({ topic, model: model || null })">Save</button>
+            <button type="button" class="btn btn-go" :disabled="busy || (topic === (data.settings.topic ?? '') && model === (data.settings.model ?? '') && mix === (data.settings.takesPerOwn ?? 2))" @click="change({ topic, model: model || null, takesPerOwn: mix })">Save</button>
           </div>
-          <p class="muted small">A queued topic is used once, then cleared, and goes ahead of your ideas. The research avoids repeating the last run's category.</p>
+          <p class="muted small">A queued topic is used once, then cleared, and goes ahead of your ideas. The mix only counts posts the AI chose itself: your topics and ideas are written whenever you ask.</p>
         </section>
       </div>
 

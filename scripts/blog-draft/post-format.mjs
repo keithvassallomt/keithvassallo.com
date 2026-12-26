@@ -9,6 +9,12 @@ import { SHARE_KEYS } from '../../src/lib/post-checks.mjs';
 
 const SHARE_NAMES = { linkedin: 'LinkedIn', x: 'X', bluesky: 'Bluesky', threads: 'Threads', mastodon: 'Mastodon', facebook: 'Facebook' };
 const TAIL = ['title alternatives', 'details', 'share', 'cover', 'for keith', 'changes', 'style lessons'];
+/** How many cover scenes the writer proposes: the first is drawn, the others are a tap away in the admin. */
+export const COVER_SCENES = 3;
+
+// What makes a cover scene, for the writer and for a new cover (the look is in cover.mjs)
+export const COVER_SCENE =
+  "A scene is literal and funny: it shows the post's joke happening, with one or two characters doing something and the props that make it obvious, so someone who hasn't read the post gets it at a glance. Never an abstract shape, a metaphor that needs explaining, a logo, a user interface, a screenshot or a real person. Wording may appear on an object in the scene (a sign, a T-shirt, a receipt) only when the wording is the joke: put it in double quotes, six words at most.";
 
 /** The reply format, for the writer's instructions. A revision also says what it changed. */
 export function replyFormat({ revision = false } = {}) {
@@ -28,8 +34,14 @@ export function replyFormat({ revision = false } = {}) {
     : `
 ## Cover
 
-- Scene: <one sentence: a literal, funny scene for the cover illustration that shows the post's joke. No text, logos or screenshots in it>
+Three different scenes for the cover illustration, the best first. ${COVER_SCENE}
+
+- Scene: <the best scene, in one sentence>
 - Alt: <that scene described for someone who can't see it>
+- Scene: <a second, different idea>
+- Alt: <its description>
+- Scene: <a third>
+- Alt: <its description>
 `;
   return `\`\`\`
 # <the title>
@@ -92,6 +104,19 @@ function listItems(text) {
     else if (row.trim()) items.push(row.trim());
   }
   return items.filter((item) => item && !/^(none|nothing|n\/a)\.?$/i.test(item));
+}
+
+/** The cover scenes the writer proposed, each with its alt text, in the order given. */
+function coverScenes(text) {
+  const scenes = [];
+  for (const item of listItems(text)) {
+    const pair = /^\**(scene|alt)\**\s*:\s*(.*)$/i.exec(item.replace(/^\d+[.)]\s*/, ''));
+    if (!pair) continue;
+    const value = pair[2].trim();
+    if (pair[1].toLowerCase() === 'scene') scenes.push({ scene: value, alt: '' });
+    else if (scenes.length && !scenes.at(-1).alt) scenes.at(-1).alt = value;
+  }
+  return scenes.filter((item) => item.scene).map((item) => ({ scene: item.scene, alt: item.alt || item.scene })).slice(0, COVER_SCENES);
 }
 
 /** "Key: value" lines, with or without a list marker, keyed in lower case. */
@@ -163,8 +188,8 @@ export function readReply(reply, { revision = false } = {}) {
   }
   const shareText = sections(tail.share ?? '', 3);
   const share = Object.fromEntries(SHARE_KEYS.map((key) => [key, shareText[SHARE_NAMES[key].toLowerCase()] ?? '']));
-  const cover = fields(tail.cover);
-  if (!revision && !cover.scene) problems.push('"## Cover" needs a "- Scene: ..." line and a "- Alt: ..." line.');
+  const scenes = coverScenes(tail.cover);
+  if (!revision && !scenes.length) problems.push('"## Cover" needs a "- Scene: ..." line and a "- Alt: ..." line.');
   const forKeith = listItems(tail['for keith']);
 
   const post = {
@@ -181,7 +206,7 @@ export function readReply(reply, { revision = false } = {}) {
     notes_for_keith: forKeith.filter((item) => !item.endsWith('?')),
     ...(revision
       ? { changes: listItems(tail.changes), style_lessons: listItems(tail['style lessons']) }
-      : { cover_idea: cover.scene ?? '', cover_alt: cover.alt ?? cover.scene ?? '' }),
+      : { cover_idea: scenes[0]?.scene ?? '', cover_alt: scenes[0]?.alt ?? '', cover_scenes: scenes }),
   };
   return { post, problems };
 }

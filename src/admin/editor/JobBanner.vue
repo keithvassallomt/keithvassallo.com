@@ -29,6 +29,10 @@ STAGES.generate = [
   ['saving', 'Saving'],
 ];
 STAGES.revise = [['queued', 'Waiting to start'], ['starting', 'Starting'], ['revising', 'Revising, with the checks and build'], ['saving', 'Saving']];
+// A rewrite is a new draft, so it meets the bus test's reader as a first draft does
+const REWRITE = [['queued', 'Waiting to start'], ['starting', 'Starting'], ['revising', 'Rewriting, with the checks and build'], ['reviewing', 'Bus test'], ['punching', 'Punch-up, if it needs one'], ['saving', 'Saving']];
+// A fresh batch of pitches writes nothing
+const PITCHES = [['queued', 'Waiting to start'], ['starting', 'Starting'], ['pitching', 'Pitches'], ['saving', 'Saving']];
 STAGES.cover = [['queued', 'Waiting to start'], ['starting', 'Starting'], ['cover', 'Drawing the cover'], ['saving', 'Saving']];
 const TITLES = {
   publish: 'Publishing',
@@ -44,8 +48,12 @@ const AI = new Set(['generate', 'revise', 'cover']);
 const current = ref({ ...props.job });
 let timer = null;
 
+const rewriting = computed(() => current.value.kind === 'revise' && current.value.params?.scope === 'rewrite');
+const pitching = computed(() => current.value.kind === 'generate' && !!current.value.params?.pitchOnly);
+const title = computed(() => (pitching.value ? 'Pitching a fresh batch' : rewriting.value ? 'Rewriting' : TITLES[current.value.kind]));
+
 const steps = computed(() => {
-  const list = STAGES[current.value.kind] ?? STAGES.publish;
+  const list = pitching.value ? PITCHES : rewriting.value ? REWRITE : (STAGES[current.value.kind] ?? STAGES.publish);
   const shown = current.value.dryRun ? list.slice(0, 3) : list;
   const at = shown.findIndex(([stage]) => stage === current.value.stage);
   return shown.map(([stage, label], index) => ({
@@ -60,9 +68,10 @@ const doneTitle = computed(() => {
   if (kind === 'generate') {
     if (outcome === 'skip') return 'No post this time: nothing met the editorial bar';
     if (outcome === 'ask') return 'It needs your angle before it writes. Answer below.';
+    if (outcome === 'pitches') return 'The fresh pitches are in';
     return 'The draft is ready';
   }
-  if (kind === 'revise') return 'The revision is ready';
+  if (kind === 'revise') return rewriting.value ? 'The rewrite is ready' : 'The revision is ready';
   if (kind === 'cover') return 'The new cover is ready';
   return kind === 'publish' ? 'Live' : 'Done';
 });
@@ -95,11 +104,11 @@ watch(
   <div class="card job" :class="current.status" role="status">
     <div class="top">
       <strong>
-        <template v-if="current.status === 'failed'">{{ TITLES[current.kind] ?? 'The job' }} stopped</template>
+        <template v-if="current.status === 'failed'">{{ title ?? 'The job' }} stopped</template>
         <template v-else-if="current.status === 'done' && current.dryRun">The build passed. Nothing was published.</template>
         <template v-else-if="current.status === 'cancelled'">Cancelled</template>
         <template v-else-if="current.status === 'done'">{{ doneTitle }}</template>
-        <template v-else>{{ TITLES[current.kind] ?? 'Working' }}{{ current.dryRun ? ' (checking only)' : '' }}</template>
+        <template v-else>{{ title ?? 'Working' }}{{ current.dryRun ? ' (checking only)' : '' }}</template>
       </strong>
       <span class="links">
         <a v-if="current.status === 'done' && current.kind === 'publish' && !current.dryRun && slug" :href="`https://keithvassallo.com/blog/${slug}`" target="_blank" rel="noopener">View it<Icon name="external" /></a>

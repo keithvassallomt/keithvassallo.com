@@ -1,16 +1,19 @@
 // The AI jobs (docs/blog-admin-plan.md, stage 5): generating, revising and new covers. The API
 // records a job and starts blog-ai.yml in the private repository, which runs
 // scripts/blog-admin/ai-job.mjs with Keith's private material and reports back on the job.
-// Generating an empty post takes Keith's next idea first, and a run that stopped to ask him for
-// his angle carries on from here once he answers (stage 9).
+// Generating an empty post takes Keith's next idea first. The pitches a run didn't write stay
+// on the post as cards, and pitchAction is what Keith does with one: has it written instead,
+// keeps it for later, or asks for a fresh batch. A post from before the cards, whose run
+// stopped to ask him for his angle, still carries on from here once he answers (stage 9).
 // Also: which models to offer (from models.dev), the AI settings, and what the runs cost.
 import { randomUUID } from 'node:crypto';
 import { GetCommand, PutCommand, QueryCommand } from '@aws-sdk/lib-dynamodb';
 import { GetObjectCommand } from '@aws-sdk/client-s3';
+import { COVER_STYLES, DEFAULT_COVER_STYLE } from '../../../../src/lib/cover-styles.mjs';
 import { changedNotes } from '../../../../src/lib/notes-changes.mjs';
 import { ideaNotes } from '../../../../src/lib/private-notes.mjs';
 import { GitHubError, cancelRun, dispatch } from './github.mjs';
-import { takeIdea } from './notes.mjs';
+import { keepForLater, recordPick, takeIdea } from './notes.mjs';
 import { allPosts, editable, writeFields } from './posts.mjs';
 import { AI_KINDS, BUCKET, HttpError, TABLE, busy, db, loadPost, now, s3, setting, update } from './store.mjs';
 
@@ -31,6 +34,8 @@ export const AI_DEFAULTS = {
   defaultModel: 'gpt-6.1-sol',
   effort: 'high',
   imageModel: 'gpt-image-2.5-flare',
+  // The look of a drawn cover (src/lib/cover-styles.mjs)
+  coverStyle: DEFAULT_COVER_STYLE,
   generations: ['gpt-6', 'gpt-5.6'],
   cap: null,
   webSearchRate: null,
@@ -170,6 +175,10 @@ export async function saveAiSettings(input = {}) {
     if (!IMAGE_MODELS.includes(input.imageModel)) throw new HttpError(400, `The image model is one of ${IMAGE_MODELS.join(', ')}`);
     next.imageModel = input.imageModel;
   }
+  if (input.coverStyle !== undefined) {
+    if (!Object.hasOwn(COVER_STYLES, input.coverStyle)) throw new HttpError(400, `The cover style is one of ${Object.keys(COVER_STYLES).join(', ')}`);
+    next.coverStyle = input.coverStyle;
+  }
   if (input.generations !== undefined) {
     const ok = Array.isArray(input.generations) && input.generations.length && input.generations.every((value) => /^gpt-\d+(\.\d+)?$/.test(value));
     if (!ok) throw new HttpError(400, 'Generations look like gpt-6 or gpt-5.6');
@@ -240,7 +249,14 @@ async function choices(input, settings) {
   if (!EFFORTS.includes(effort)) throw new HttpError(400, `Reasoning effort is one of ${EFFORTS.join(', ')}`);
   const imageModel = input.imageModel ?? settings.imageModel;
   if (!IMAGE_MODELS.includes(imageModel)) throw new HttpError(400, `The image model is one of ${IMAGE_MODELS.join(', ')}`);
-  return { model, effort, imageModel };
+  const coverStyle = Object.hasOwn(COVER_STYLES, settings.coverStyle) ? settings.coverStyle : DEFAULT_COVER_STYLE;
+  return { model, effort, imageModel, coverStyle };
+}
+
+/** What every generate run is told: the models, where it came from and the blog's mix. */
+async function generateParams(input, settings) {
+  const { takesPerOwn } = (await setting('weekly')) ?? {};
+  return { ...(await choices(input, settings)), source: input.source === 'weekly' ? 'weekly' : 'on request', ...(Number.isInteger(takesPerOwn) ? { takesPerOwn } : {}) };
 }
 
 /** Whether a job could start on this post now; throws the reason it can't. */
@@ -299,7 +315,7 @@ export async function startAiJob(kind, post, params) {
  */
 export async function generatePost(id, input = {}) {
   const settings = await aiSettings();
-  const params = { ...(await choices(input, settings)), source: input.source === 'weekly' ? 'weekly' : 'on request' };
+  const params = await generateParams(input, settings);
   let post = await loadPost(id);
   if (input.answers) return answerAsk(post, input.answers, params);
   if (!post.notes.trim() && !post.body.trim() && input.idea !== false) {
@@ -351,6 +367,83 @@ async function answerAsk(post, answers, params) {
   return result;
 }
 
+// ---- the cards beside a draft ----------------------------------------------------------
+
+const quoted = (card) => `"${card.title}" (${card.form}${card.from_commits ? ', from his commits' : ''})`;
+
+/** A card as an idea in Keith's queue: its title, then what the pitch said. */
+const cardIdea = (card) => ({
+  title: card.title.slice(0, 200),
+  details: [card.take, card.why_care, card.opening_line ? `Opening line: ${card.opening_line}` : '', card.source ? `Source: ${card.source}` : ''].filter(Boolean).join('\n\n'),
+});
+
+const angleLine = (card) => `My angle: ${card.title}. ${card.take}`;
+
+/**
+ * What Keith does with a card beside a draft (the pitches a run didn't write, or the other
+ * angles his own topic could have taken). `action` is:
+ *   write  the card with this `id` is written instead of the draft, which stays in History
+ *   later  it joins his ideas, for another week
+ *   fresh  the pitches are replaced by a new batch, and the draft is left alone
+ * Each is noted for the ideas desk, which learns from it which pitches he goes for.
+ */
+export async function pitchAction(id, input = {}) {
+  const post = await loadPost(id);
+  const cards = post.pitches ?? [];
+  const settings = await aiSettings();
+
+  if (input.action === 'fresh') {
+    if (cards.some((card) => card.kind === 'angle')) throw new HttpError(409, 'These are angles on your own topic, so there is no fresh batch to ask for. Change the brief and generate again.');
+    const result = await startAiJob('generate', post, { ...(await generateParams(input, settings)), pitchOnly: true });
+    const passed = cards.filter((card) => card.state === 'open');
+    if (passed.length) await recordPick(`Asked for a fresh batch. None of these was what he wanted: ${passed.map(quoted).join('; ')}.`);
+    return result;
+  }
+
+  const card = cards.find((item) => item.id === input.id);
+  if (!card) throw new HttpError(409, 'That pitch has gone since the page loaded. Reload to see the ones there now.');
+  const written = cards.find((item) => item.state === 'written');
+
+  if (input.action === 'later') {
+    if (card.state !== 'open') throw new HttpError(409, card.state === 'later' ? 'That one is already in your ideas.' : 'That one is the draft.');
+    const ideaId = await keepForLater(cardIdea(card));
+    const pitches = cards.map((item) => (item.id === card.id ? { ...item, state: 'later', ideaId } : item));
+    await update({ pk: 'POST', sk: id }, { pitches });
+    if (card.kind === 'pitch') await recordPick(`Saved for later: ${quoted(card)}.`);
+    return { pitches };
+  }
+
+  if (input.action === 'write') {
+    if (card.state === 'written') throw new HttpError(409, 'The draft is already this one.');
+    const params = { ...(await generateParams(input, settings)), card: card.id };
+    let result;
+    if (card.kind === 'angle') {
+      // His topic again, with this angle in place of the one the draft took
+      const others = new Set(cards.filter((item) => item.kind === 'angle').map(angleLine));
+      const notes = [...post.notes.split(/\n{2,}/).map((part) => part.trim()).filter((part) => part && !others.has(part)), angleLine(card)].join('\n\n');
+      result = await startAiJob('generate', { ...post, notes }, { ...params, ...(post.pitchesJob ? { resumeFrom: post.pitchesJob } : {}) });
+      try {
+        await writeFields(post.id, { notes }, post.version, { updated: now() });
+      } catch (error) {
+        console.error('The angle started the run but did not save to the notes', error);
+      }
+    } else {
+      result = await startAiJob('generate', post, params);
+      await recordPick(`Had it written instead of ${written ? `the job's pick, ${quoted(written)}` : 'the draft'}: ${quoted(card)}.`);
+    }
+    // One he had kept for later is being written now, so it leaves his ideas
+    if (card.ideaId) {
+      try {
+        await takeIdea(card.ideaId);
+      } catch (error) {
+        console.error('The idea stayed in the queue', error);
+      }
+    }
+    return result;
+  }
+  throw new HttpError(400, 'Choose what to do with the pitch: write, later or fresh.');
+}
+
 export async function revisePost(id, input = {}) {
   const post = await loadPost(id);
   if (!post.body.trim()) throw new HttpError(409, 'There is nothing to revise yet. Generate the post, or write some of it, first.');
@@ -362,11 +455,14 @@ export async function revisePost(id, input = {}) {
   // Answers to the draft's questions, or ones Keith left out, are on the post itself
   const answered = (post.questions ?? []).some((question) => question.answer.trim() || question.left);
   const notes = changedNotes(await notesSeen(post), post.notes);
-  if (!clean.length && !request.trim() && !answered && !notes.length) {
-    throw new HttpError(400, 'Add a note on a passage, an overall request, an answer to a question or a change to your notes for the AI, so the AI knows what to change.');
+  // A rewrite needs nothing new from him: the brief is enough to start again from
+  if (input.scope !== 'rewrite' && !clean.length && !request.trim() && !answered && !notes.length) {
+    throw new HttpError(400, 'Say what should change, add a note on a passage, answer a question or change the brief, so the AI knows what to do.');
   }
   const settings = await aiSettings();
-  return startAiJob('revise', post, { ...(await choices(input, settings)), highlights: clean, request, notes, learn: input.learn !== false });
+  // A touch-up changes what he asked for. A rewrite starts again from his brief
+  const scope = input.scope === 'rewrite' ? 'rewrite' : 'touchup';
+  return startAiJob('revise', post, { ...(await choices(input, settings)), highlights: clean, request, notes, scope, learn: input.learn !== false });
 }
 
 /**
@@ -387,7 +483,10 @@ export async function coverPost(id, input = {}) {
   const instruction = typeof input.instruction === 'string' ? input.instruction : '';
   // Only a direction can stand in for the house style
   const overrideStyle = input.overrideStyle === true && !!instruction.trim();
-  return startAiJob('cover', post, { ...(await choices(input, settings)), instruction, overrideStyle });
+  // One of the scenes the writer proposed with the draft, by its place in the list
+  const scene = !instruction.trim() && Number.isInteger(input.scene) ? ((post.coverScenes ?? [])[input.scene] ?? null) : null;
+  if (Number.isInteger(input.scene) && !instruction.trim() && !scene) throw new HttpError(409, 'That scene has gone since the page loaded.');
+  return startAiJob('cover', post, { ...(await choices(input, settings)), instruction, overrideStyle, ...(scene ? { scene } : {}) });
 }
 
 export async function cancelJob(id) {

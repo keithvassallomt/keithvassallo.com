@@ -1,7 +1,7 @@
 <script setup>
-// Starting a generate run. What the AI does depends on what the post already has: its notes
-// for the AI, its body, both or neither. With neither, it writes Keith's next idea, unless he
-// would rather it picked a topic itself.
+// Starting a generate run. What the AI does depends on what the post already has: its brief,
+// its body, both or neither. With neither, it writes Keith's next idea, unless he would
+// rather it pitched topics itself and wrote the best.
 import { computed, onMounted, ref } from 'vue';
 import { api } from '../api.js';
 import Dialog from '../Dialog.vue';
@@ -17,10 +17,10 @@ const emit = defineEmits(['close', 'generate']);
 
 const choice = ref({});
 const MODES = {
-  neither: ['Neither', 'Writes your next idea, or picks a topic itself'],
-  notes: ['Notes only', 'Writes about your notes'],
+  neither: ['Neither', 'Writes your next idea, or pitches topics itself'],
+  notes: ['Brief only', 'Writes from your brief'],
   body: ['Body only', 'Keeps your draft and builds on it'],
-  both: ['Both', 'Follows the notes, builds on the body'],
+  both: ['Both', 'Follows the brief, builds on the body'],
 };
 const mode = computed(() => {
   const notes = !!props.notes.trim();
@@ -39,11 +39,11 @@ const explanation = computed(
   () =>
     ({
       neither: nextIdea.value && useIdea.value
-        ? 'It writes the idea at the top of your queue, which then leaves the list. If your idea doesn’t say what you think, it asks before it writes.'
-        : 'Nothing to go on yet, so it researches and picks a topic itself.',
-      notes: 'It writes about your notes. Facts in them count as yours, so it can write about them in the first person.',
+        ? 'It writes the idea at the top of your queue, which then leaves the list. If the idea doesn’t say what you think, it writes the angle it rates best and offers you the others.'
+        : 'Nothing to go on yet, so it pitches eight topics, writes the best and leaves the rest beside the draft for you to pick from.',
+      notes: 'It writes from your brief. Facts in it count as yours, so it can write about them in the first person. If the brief doesn’t say what you think, it writes the angle it rates best and offers you the others.',
       body: 'It treats what you have written as your rough draft: it keeps your words where they work, and researches, expands and finishes it.',
-      both: 'It follows your notes and builds on what you have written, keeping your words where they work.',
+      both: 'It follows your brief and builds on what you have written, keeping your words where they work.',
     })[mode.value],
 );
 </script>

@@ -63,6 +63,7 @@ export const routes = {
   'DELETE /posts/{id}/pin': ({ id }) => publishing.unpinPost(id),
   'POST /posts/{id}/repo': ({ id, body }) => publishing.repoChoice(id, body),
   'POST /posts/{id}/generate': ({ id, body }) => ai.generatePost(id, body),
+  'POST /posts/{id}/pitches': ({ id, body }) => ai.pitchAction(id, body),
   'POST /posts/{id}/revise': ({ id, body }) => ai.revisePost(id, body),
   'POST /posts/{id}/cover': ({ id, body }) => ai.coverPost(id, body),
   'GET /posts/{id}/ai': ({ id }) => ai.aiNotes(id),

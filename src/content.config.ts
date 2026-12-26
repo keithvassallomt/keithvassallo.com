@@ -7,7 +7,7 @@ const categories = defineCollection({
   schema: z.object({
     name: z.string(),
     description: z.string(),
-    // Accent colours from the site palette; see the --c-* tokens in BlogShell.astro
+    // Accent colours from the site palette; see the --c-* tokens in src/styles/blog-palette.css
     color: z.enum(['green', 'orange', 'cyan', 'purple', 'blue', 'red', 'indigo', 'yellow', 'pink', 'lime']),
   }),
 });

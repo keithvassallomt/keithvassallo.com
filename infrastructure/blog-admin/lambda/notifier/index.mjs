@@ -62,11 +62,15 @@ function message(job, post) {
     if (job.outcome === 'skip') {
       return { event: 'weekly', subject: 'No draft: nothing met the bar', text: job.reason ?? 'The research found no topic that met the editorial bar.', link };
     }
+    if (job.outcome === 'pitches') {
+      const open = (post?.pitches ?? []).filter((card) => card.state === 'open').map((card) => `- ${card.title}`).join('\n');
+      return { event: 'revision', subject: `Fresh pitches: ${title}`, text: `The fresh batch is beside the draft. Pick one to have it written instead.${open ? `\n\n${open}` : ''}`, link };
+    }
     const weekly = job.params?.source === 'weekly';
     return { event: 'draft', subject: `${weekly ? 'Weekly draft' : 'Draft'} ready: ${title}`, text: [title, forYou(post), post?.description ?? ''].filter(Boolean).join('\n\n'), link };
   }
   if (job.kind === 'revise') {
-    return { event: 'revision', subject: `Revision ready: ${title}`, text: [(job.changes ?? []).map((change) => `- ${change}`).join('\n'), forYou(post)].filter(Boolean).join('\n\n'), link };
+    return { event: 'revision', subject: `${job.params?.scope === 'rewrite' ? 'Rewrite' : 'Revision'} ready: ${title}`, text: [(job.changes ?? []).map((change) => `- ${change}`).join('\n'), forYou(post)].filter(Boolean).join('\n\n'), link };
   }
   if (job.kind === 'cover') return { event: 'revision', subject: `New cover: ${title}`, text: `The new cover for "${title}" is in.`, link };
   if (job.kind === 'publish') return { event: 'live', subject: `Live: ${title}`, text: `"${title}" is live${live ? ` at ${live}` : ''}.`, link: live ?? link };

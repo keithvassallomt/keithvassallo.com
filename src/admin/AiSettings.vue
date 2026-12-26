@@ -1,8 +1,10 @@
 <script setup>
 // Settings for the AI runs: the default model, which generations to offer, reasoning effort,
-// the image model, the monthly cap and the rates for web searches and images
+// the image model, the look of a drawn cover, the monthly cap and the rates for web searches
+// and images
 import { onMounted, ref } from 'vue';
 import { api } from './api.js';
+import { COVER_STYLES } from '../lib/cover-styles.mjs';
 import { dollars, loadModels } from './models.js';
 
 const data = ref(null);
@@ -31,10 +33,10 @@ async function save() {
   saving.value = true;
   message.value = '';
   try {
-    const { defaultModel, effort, imageModel, generations, cap, webSearchRate, imageRate } = form.value;
+    const { defaultModel, effort, imageModel, coverStyle, generations, cap, webSearchRate, imageRate } = form.value;
     await api('/settings/ai', {
       method: 'PUT',
-      body: { defaultModel, effort, imageModel, generations, cap: number(cap), webSearchRate: number(webSearchRate), imageRate: number(imageRate) },
+      body: { defaultModel, effort, imageModel, coverStyle, generations, cap: number(cap), webSearchRate: number(webSearchRate), imageRate: number(imageRate) },
     });
     await load(true);
     failed.value = false;
@@ -85,11 +87,14 @@ async function save() {
         <label><span class="label">Image model</span>
           <select v-model="form.imageModel" class="inp"><option v-for="model in data.imageModels" :key="model">{{ model }}</option></select>
         </label>
+        <label><span class="label">Cover style</span>
+          <select v-model="form.coverStyle" class="inp"><option v-for="(style, id) in COVER_STYLES" :key="id" :value="id">{{ style.name }}</option></select>
+        </label>
         <label><span class="label">Monthly cap, dollars</span><input v-model="form.cap" class="inp" inputmode="decimal" placeholder="No cap" /></label>
         <label><span class="label">Web search, per 1,000</span><input v-model="form.webSearchRate" class="inp" inputmode="decimal" placeholder="OpenAI's rate" /></label>
         <label><span class="label">Cover image, each</span><input v-model="form.imageRate" class="inp" inputmode="decimal" placeholder="OpenAI's rate" /></label>
       </div>
-      <p class="muted small-note">Once a month's runs reach the cap, new ones are refused until the 1st, the weekly one included. Without the two rates, run costs cover tokens only.</p>
+      <p class="muted small-note">Once a month's runs reach the cap, new ones are refused until the 1st, the weekly one included. Without the two rates, run costs cover tokens only. The cover style is the look of a drawn cover. A post that shows off an app gets a real screenshot instead.</p>
       <div class="actions">
         <button type="button" class="btn btn-go" :disabled="saving" @click="save">Save</button>
       </div>

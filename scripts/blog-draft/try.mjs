@@ -12,8 +12,12 @@
 //   ... --pitches                                 stops after the pitches
 //   ... --notes notes.md                          Keith's notes for the post, as in the admin
 //   ... --draft rough.md                          his rough draft
+//   ... --pitch pitch.json                        writes a saved pitch, as when Keith picks a
+//                                                 card: { "pitches": [...], "index": 0 }
 //   ... --revise /tmp/try/a-slug/run.json --request "Make the opening shorter"
 //                                                 revises a post an earlier dry run wrote
+//   ... --revise ... --request ... --rewrite      starts that post again instead of touching
+//                                                 it up, with the bus test after
 //   ... --model claude-opus-5-6 --effort high     the writer (default: BLOG_MODEL, as the job)
 //   ... --keys ~/.config/keys                     a folder holding anthropic.key and openai.key,
 //                                                 for when the keys aren't in the environment
@@ -39,11 +43,13 @@ const { values: args } = parseArgs({
     effort: { type: 'string' },
     keys: { type: 'string' },
     pitches: { type: 'boolean' },
+    pitch: { type: 'string' },
     revise: { type: 'string' },
     request: { type: 'string' },
+    rewrite: { type: 'boolean' },
   },
 });
-if (!args.private || !args.out) throw new Error('Usage: try.mjs --private <dir> --out <dir> [--notes <file>] [--draft <file>] [--pitches] [--revise <run.json> --request <text>] [--model <id>] [--effort <level>] [--keys <dir>]');
+if (!args.private || !args.out) throw new Error('Usage: try.mjs --private <dir> --out <dir> [--notes <file>] [--draft <file>] [--pitches] [--pitch <file>] [--revise <run.json> --request <text> [--rewrite]] [--model <id>] [--effort <level>] [--keys <dir>]');
 if (args.revise && !args.request?.trim()) throw new Error('--revise needs --request: what Keith asks to be changed');
 
 // Keys from a folder never leave this process: they aren't printed or passed to anything else
@@ -126,7 +132,7 @@ function finish(folder, name, text, record) {
     path.join(folder, name === 'revised.md' ? 'revision.json' : 'run.json'),
     `${JSON.stringify({ ...record, models, effort: reasoning.effort, summaries: trace.summaries, usage: { ...usage, calls: undefined }, calls: usage.calls }, null, 2)}\n`,
   );
-  console.log(runSummary(record.attempts ?? 0));
+  console.log(runSummary(record.revision?.attempts ?? record.attempts ?? 0));
   console.log(`Written to ${path.join(folder, name)}`);
 }
 
@@ -154,6 +160,8 @@ if (args.pitches) {
     facts: [`The take: ${record.brief?.chosen?.thesis ?? ''}`, '', 'Facts:', ...(record.brief?.evidence ?? []).map((item) => `- ${item.claim} (${item.source})`)].join('\n'),
     form,
     limit: revisionLimit({ form }),
+    scope: args.rewrite ? 'rewrite' : 'touchup',
+    take: record.brief?.chosen?.thesis ?? '',
     save(post) {
       revised = post;
     },
@@ -173,8 +181,9 @@ if (args.pitches) {
     '',
     '## About this revision',
     '',
-    bullets([`Asked: ${args.request.trim()}`, `${post.body.split(/\s+/).filter(Boolean).length} words, was ${before.body.split(/\s+/).filter(Boolean).length}`, `Writing attempts: ${written.attempts}`, revised ? 'Passed the checks' : 'Did not pass the checks']),
+    bullets([`Asked: ${args.request.trim()}`, args.rewrite ? 'A rewrite, not a touch-up' : 'A touch-up', `${post.body.split(/\s+/).filter(Boolean).length} words, was ${before.body.split(/\s+/).filter(Boolean).length}`, `Writing attempts: ${written.attempts}${written.punchedUp ? ', including a punch-up' : ''}`, revised ? 'Passed the checks' : 'Did not pass the checks']),
     '',
+    ...(written.reviews.length ? ['## Bus test', '', bullets(written.reviews.map((review, index) => `${index ? 'After the punch-up' : 'The rewrite'}: ${scores(review)}. ${review.verdict}. ${review.one_line}`)), ''] : []),
     ...(written.problems.length ? ['## Checks that still fail', '', bullets(written.problems), ''] : []),
     '## Changes',
     '',
@@ -192,12 +201,16 @@ if (args.pitches) {
     '',
     bullets([...post.questions_for_keith, ...post.notes_for_keith]),
   ].join('\n');
-  finish(folder, 'revised.md', text, { ...record, revision: { request: args.request.trim(), post, problems: written.problems, attempts: written.attempts } });
+  finish(folder, 'revised.md', text, { ...record, revision: { request: args.request.trim(), scope: args.rewrite ? 'rewrite' : 'touchup', post, problems: written.problems, attempts: written.attempts, reviews: written.reviews, punchedUp: written.punchedUp } });
 } else {
   const topic = read(args.notes);
   const roughDraft = read(args.draft);
-  // A dry run has nobody to ask, so the research always goes on to write
-  const run = await pipeline.generate({ topic, roughDraft, mode: { requested: !!(topic || roughDraft), canAsk: false, resumed: false, aiChooses: false } });
+  // A saved pitch is written as when Keith picks a card beside a draft
+  const chosen = args.pitch ? JSON.parse(read(args.pitch)) : null;
+  if (chosen && !chosen.pitches?.[chosen.index]) throw new Error(`${args.pitch} needs "pitches" and the "index" of the one to write`);
+  const requested = !chosen && !!(topic || roughDraft);
+  // As in the admin: a bare topic gets the angle the research rates best, and the others are offered
+  const run = await pipeline.generate({ topic: chosen ? '' : topic, roughDraft: chosen ? '' : roughDraft, mode: { requested, canAsk: requested, resumed: false, aiChooses: false }, chosen });
   const { brief, post } = run;
   const folder = path.join(outDir, post?.slug || 'no-post');
   mkdirSync(folder, { recursive: true });
@@ -236,12 +249,13 @@ if (args.pitches) {
     '',
     bullets([...(post?.questions_for_keith ?? []), ...(post?.notes_for_keith ?? []), ...run.notes, ...run.imageNotes]),
     '',
-    ...(post ? ['## Cover', '', bullets([`Scene: ${post.cover_idea}`, `Alt: ${post.cover_alt}`]), '', '## Details', '', bullets([`Slug: ${post.slug}`, `Category: ${post.category}`, `Tags: ${post.tags.join(', ')}`]), '', '## Share', '', ...SHARE_KEYS.flatMap((key) => [`### ${key}`, '', post.share[key] ?? '', '']), ''] : []),
+    ...(run.angles?.length > 1 ? ['## Other angles offered', '', bullets(run.angles.slice(1).map((angle) => `${angle.title}: ${angle.summary}`)), ''] : []),
+    ...(post ? ['## Cover', '', bullets((post.cover_scenes?.length ? post.cover_scenes : [{ scene: post.cover_idea, alt: post.cover_alt }]).map((scene, index) => `${index ? 'Another scene' : 'Scene'}: ${scene.scene} (alt: ${scene.alt})`)), '', '## Details', '', bullets([`Slug: ${post.slug}`, `Category: ${post.category}`, `Tags: ${post.tags.join(', ')}`]), '', '## Share', '', ...SHARE_KEYS.flatMap((key) => [`### ${key}`, '', post.share[key] ?? '', '']), ''] : []),
     '## Facts the research found',
     '',
     bullets((brief.evidence ?? []).map((item) => `${item.claim} (${item.source})`)),
     '',
     ...(brief.pitches?.length ? ['## Pitches', '', ...pitchLines(brief.pitches)] : []),
   ].join('\n');
-  finish(folder, 'post.md', text, { outcome: run.outcome, reason: run.reason ?? null, brief, post: post ?? null, problems: run.problems ?? [], attempts: run.attempts, reviews: run.reviews, punchedUp: run.punchedUp, facts: run.facts, notes: run.notes });
+  finish(folder, 'post.md', text, { outcome: run.outcome, reason: run.reason ?? null, brief, post: post ?? null, problems: run.problems ?? [], attempts: run.attempts, reviews: run.reviews, punchedUp: run.punchedUp, facts: run.facts, notes: run.notes, angles: run.angles ?? [] });
 }

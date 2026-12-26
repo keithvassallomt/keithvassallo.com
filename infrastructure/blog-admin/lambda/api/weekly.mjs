@@ -1,6 +1,6 @@
 // The weekly run (docs/blog-admin-plan.md, stage 6). Every Saturday at 09:00 UK time an
 // EventBridge Scheduler timer calls this Lambda, and timer() reads these settings: whether it
-// runs, a week to skip, a topic queued for the next run and the model. The rest is the admin's
+// runs, a week to skip, a topic queued for the next run, the model and the blog's mix. The rest is the admin's
 // side: the settings, the past runs, and running one straight away.
 import { randomUUID } from 'node:crypto';
 import { PutCommand, QueryCommand } from '@aws-sdk/lib-dynamodb';
@@ -9,7 +9,10 @@ import { MODEL_NAME, aiSettings, generatePost, spend } from './ai.mjs';
 import { EDITABLE, allPosts } from './posts.mjs';
 import { HttpError, TABLE, db, now, setting } from './store.mjs';
 
-const DEFAULTS = { enabled: true, topic: '', model: null, skip: null };
+// takesPerOwn: how many posts that aren't about Keith's own work the AI chooses for each one
+// that is (pickPitch in scripts/blog-draft/pipeline.mjs, which holds the same range)
+const DEFAULTS = { enabled: true, topic: '', model: null, skip: null, takesPerOwn: 2 };
+const TAKES_PER_OWN_RANGE = [1, 4];
 
 const ukDate = (date = new Date()) => new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/London' }).format(date);
 
@@ -78,6 +81,11 @@ export async function saveWeekly(input = {}) {
   if (input.model !== undefined) {
     if (input.model !== null && !MODEL_NAME.test(input.model)) throw new HttpError(400, 'That isn’t a model name');
     next.model = input.model;
+  }
+  if (input.takesPerOwn !== undefined) {
+    const [least, most] = TAKES_PER_OWN_RANGE;
+    if (!Number.isInteger(input.takesPerOwn) || input.takesPerOwn < least || input.takesPerOwn > most) throw new HttpError(400, `The mix is a whole number from ${least} to ${most}`);
+    next.takesPerOwn = input.takesPerOwn;
   }
   if (input.skip !== undefined) next.skip = input.skip === 'next' ? nextRun() : null;
   await db.send(new PutCommand({ TableName: TABLE, Item: { pk: 'SETTING', sk: 'weekly', value: next } }));

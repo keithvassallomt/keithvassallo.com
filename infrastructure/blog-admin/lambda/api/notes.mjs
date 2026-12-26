@@ -1,12 +1,15 @@
-// Ideas and style lessons (docs/blog-admin-plan.md, stage 7): the two files in blog-private
-// that the admin edits, notes/ideas.md and instructions/keith-feedback.md. Their format is in
+// Ideas and style lessons (docs/blog-admin-plan.md, stage 7): the files in blog-private that
+// the admin edits, notes/ideas.md and instructions/keith-feedback.md, and the record of what
+// Keith did with the pitches, notes/pitch-picks.md. Their format is in
 // src/lib/private-notes.mjs. They're read and saved on GitHub with the token in Settings, so
 // every change is a commit there and git keeps the history.
 import {
   IDEAS_FILE,
   LESSONS_FILE,
+  PICKS_FILE,
   RepoFileError,
   addIdea as addToIdeas,
+  addPick,
   changeIdea,
   changeLesson,
   cleanIdea,
@@ -100,6 +103,30 @@ export const getIdeas = async () => queue(await read(IDEAS_FILE));
 export async function addIdea(input = {}) {
   const idea = validIdea(input);
   return queue(await edit(IDEAS_FILE, 'Added an idea from the blog admin', (text) => addToIdeas(text, idea, ukDay(), { next: input.next === true }).text));
+}
+
+/** Adds a pitch Keith kept for later to the end of the queue, and returns the idea's id there. */
+export async function keepForLater(input) {
+  const idea = validIdea(input);
+  let id = null;
+  await edit(IDEAS_FILE, 'Kept a pitch for later in the blog admin', (text) => {
+    const added = addToIdeas(text, idea, ukDay());
+    id = added.idea.id;
+    return added.text;
+  });
+  return id;
+}
+
+/**
+ * Notes what Keith did with a pitch, for the ideas desk to learn his taste from. The record
+ * is a nicety: a failure is logged and the action it describes stands.
+ */
+export async function recordPick(what) {
+  try {
+    await edit(PICKS_FILE, 'Noted what Keith did with a pitch in the blog admin', (text) => addPick(text, ukDay(), what));
+  } catch (error) {
+    console.error('The pick was not recorded', error);
+  }
 }
 
 /** Edits an idea's text, or with `next` alone, moves it to the top of the queue. */

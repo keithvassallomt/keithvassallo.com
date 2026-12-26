@@ -113,3 +113,19 @@ test('says what is missing', () => {
   assert.match(problems.join('\n'), /Title alternatives/);
   assert.match(problems.join('\n'), /Slug/);
 });
+
+test('a reply can propose three cover scenes, and the first is the one drawn', () => {
+  const three = REPLY.replace(
+    '- Scene: Investors shouting at a baguette.\n- Alt: A crowd of investors in suits shouting at a baguette.',
+    ['One', 'Two', 'Three'].map((name) => `- Scene: ${name} scene.\n- Alt: ${name} alt.`).join('\n'),
+  );
+  const { post, problems } = readReply(three);
+  assert.deepEqual(problems, []);
+  assert.deepEqual(post.cover_scenes, [
+    { scene: 'One scene.', alt: 'One alt.' },
+    { scene: 'Two scene.', alt: 'Two alt.' },
+    { scene: 'Three scene.', alt: 'Three alt.' },
+  ]);
+  assert.equal(post.cover_idea, 'One scene.');
+  assert.equal(post.cover_alt, 'One alt.');
+});

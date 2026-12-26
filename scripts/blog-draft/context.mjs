@@ -9,6 +9,10 @@ import { modelsUsed, usage } from './tally.mjs';
 
 export const SITE_REPO = 'keithvassallomt/keithvassallo.com';
 const MAX_PRIVATE_CHARACTERS = 600_000;
+// Posts Keith published join his voice samples (scripts/blog-admin/learn.mjs). The writer
+// reads the newest few, so the pack doesn't grow with every post
+const PUBLISHED_SAMPLE = /^published-/;
+export const PUBLISHED_SAMPLES = 3;
 
 // The model that writes, and how hard it thinks: Keith's choice in the admin, which the job
 // passes on. The other stages' models follow from it (stageModels in llm.mjs).
@@ -38,8 +42,8 @@ export function runSummary(attempts = 0) {
 /**
  * The private repository's material (see the private repository's README). `instructions` is
  * the editorial brief, Keith's personality and the lessons from his reviews. `samples` is his
- * own writing, for the voice: the small pack in voice/ where there is one, otherwise everything
- * in samples/. Briefs come oldest first.
+ * own writing, for the voice: the small pack in voice/ where there is one, with the newest few
+ * posts he has published since, otherwise everything in samples/. Briefs come oldest first.
  */
 export function loadPrivate(privateDir) {
   const read = (folder) => {
@@ -51,7 +55,10 @@ export function loadPrivate(privateDir) {
       .map((name) => ({ name, text: readFileSync(path.join(dir, name), 'utf8') }));
   };
   const instructions = read('instructions');
-  const voice = read('voice');
+  // Published samples are named by date, so the last few are the newest
+  const pack = read('voice');
+  const published = pack.filter((doc) => PUBLISHED_SAMPLE.test(doc.name)).slice(-PUBLISHED_SAMPLES);
+  const voice = pack.filter((doc) => !PUBLISHED_SAMPLE.test(doc.name) || published.includes(doc));
   const samples = voice.length ? voice : read('samples');
   const notes = read('notes');
   if (!instructions.length) throw new Error(`No instructions found in ${privateDir}/instructions`);

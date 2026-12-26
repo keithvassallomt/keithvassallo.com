@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { formRules } from './checks.mjs';
 import { applyCorrections, earlierPitches, pickPitch, pitchHistory, pitchProblems } from './pipeline.mjs';
-import { needsPunchUp, wordLimit } from './prompts.mjs';
+import { addPick } from '../../src/lib/private-notes.mjs';
+import { belowBar, needsPunchUp, revisionInput, wordLimit } from './prompts.mjs';
 
 const pitch = (title, fromCommits) => ({ title, form: fromCommits ? 'showcase' : 'take', take: 'A take.', opening_line: 'An opening.', from_commits: fromCommits });
 // Ranked: a commit pitch first, then two takes, as a model handed a commit digest tends to
@@ -111,4 +112,60 @@ test('a draft goes back for a punch-up on a low score, a low average or the read
   assert.equal(needsPunchUp(review({ funny: 2 })), true);
   assert.equal(needsPunchUp(review({ hook: 3, take: 3, funny: 3, plain: 3 })), true);
   assert.equal(needsPunchUp(review({}, 'punch_up')), true);
+});
+
+test('the runner-up is the best pitch left, and there is none when every pitch is out', () => {
+  const next = pickPitch(ranked, [], { exclude: new Set([0]) });
+  assert.equal(ranked[next.index].title, 'Take one');
+  assert.match(next.why, /best of the pitches left/);
+  assert.equal(pickPitch(ranked, [], { exclude: new Set([0, 1, 2, 3]) }), null);
+});
+
+test('the mix follows the setting: with one take for each post of his own, his work is due after one', () => {
+  const takesFirst = [pitch('Take one', false), pitch('App', true)];
+  assert.equal(takesFirst[pickPitch(takesFirst, [{ fromCommits: false }], { takesPerOwn: 1 }).index].title, 'App');
+  assert.equal(takesFirst[pickPitch(takesFirst, [{ fromCommits: false }], { takesPerOwn: 3 }).index].title, 'Take one');
+});
+
+test('a draft is below the bar on one low score or a low average, whatever the reader said', () => {
+  const scores = (value, low = {}) => ({ verdict: 'publish', scores: { hook: value, take: value, funny: value, plain: value, spine: value, form: value, title: value, ...low } });
+  assert.equal(belowBar(scores(4)), false);
+  assert.equal(belowBar(scores(4, { funny: 2 })), true);
+  assert.equal(belowBar(scores(3)), true);
+});
+
+const revision = (extra) =>
+  revisionInput({
+    today: { long: '26 December 2026', iso: '2026-12-26' },
+    catalogue: [],
+    categories: [{ id: 'ai', description: 'AI' }],
+    projects: 'projects: []',
+    samples: [],
+    notes: 'Make it about greed.',
+    research: 'The take: greed did it.',
+    current: 'The post.',
+    slug: 'a-post',
+    feedback: { requests: ['Angrier.'] },
+    limit: 900,
+    ...extra,
+  });
+
+test('a rewrite starts again from the notes, and a touch-up changes what was asked', () => {
+  assert.match(revision({ scope: 'rewrite' }), /written again, not touched up/);
+  assert.doesNotMatch(revision({}), /written again, not touched up/);
+});
+
+test('a revision is told what Keith asked for before, and what changed', () => {
+  const thread = [{ at: '2026-12-20T10:00:00.000Z', scope: 'touchup', request: 'Lose the hedging.', notes: [{ quote: 'It may be', note: 'Say it straight.' }], changes: ['Cut the caveats.'] }];
+  const input = revision({ thread });
+  assert.match(input, /<earlier_requests>/);
+  assert.match(input, /2026-12-20 \(a touch-up\)\nAsked: Lose the hedging\.\nOn "It may be": Say it straight\.\nChanged:\n- Cut the caveats\./);
+  assert.doesNotMatch(revision({}), /<earlier_requests>/);
+});
+
+test('what Keith did with a pitch is kept as one line a day, newest last', () => {
+  const once = addPick('', '2026-12-26', 'Saved for later:  "A take" (take).');
+  const twice = addPick(once, '2026-12-27', 'Asked for a fresh batch.');
+  assert.match(twice, /^# What Keith did with the pitches/);
+  assert.deepEqual(twice.trim().split('\n').slice(-2), ['- 2026-12-26: Saved for later: "A take" (take).', '- 2026-12-27: Asked for a fresh batch.']);
 });

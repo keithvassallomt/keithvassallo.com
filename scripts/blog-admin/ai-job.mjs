@@ -10,14 +10,17 @@
 //              the AI and its body: neither (the ideas desk pitches eight posts and the best
 //              that fits the blog's mix gets written), notes (Keith's topic, often the idea
 //              the API took from the top of his queue), a body (Keith's rough draft, which it
-//              keeps and builds on) or both. When his notes don't say what he thinks, the
-//              research can stop and ask him for his angle instead of writing; his answers
-//              then start a second run that reuses its research. The draft can leave gaps for
-//              his own words, and questions for him beside it.
-//   revise     rewrites the post from Keith's notes on passages, an overall request, his answers
-//              to the draft's questions and whatever he changed in its notes for the AI since
-//              the last run read them
-//   cover      draws a new cover, optionally from an instruction
+//              keeps and builds on) or both. The pitches the job didn't write stay beside
+//              the draft as cards, and so do the other angles a bare topic of his could
+//              have taken: with params.card, the run writes that card instead. With
+//              params.pitchOnly it only makes a fresh batch of cards. The draft can leave
+//              gaps for his own words, and questions for him beside it.
+//   revise     changes the post from Keith's request, his notes on passages, his answers to
+//              the draft's questions and whatever he changed in its brief since the last run
+//              read it. A touch-up changes what he asked for; a rewrite starts again from
+//              his brief. Each revision joins the post's thread, which the next one reads.
+//   cover      draws a new cover: from a direction of his, from one of the scenes the writer
+//              proposed, or from a scene it picks
 //
 // The admin's API records the job and starts blog-ai.yml in the private repository, which
 // runs this with a checkout of that repository at --private. Each stage is reported on the
@@ -62,7 +65,8 @@ if (choice.imageModel) process.env.OPENAI_IMAGE_MODEL = choice.imageModel;
 
 const { buildSite, checkSlug } = await import('../blog-draft/checks.mjs');
 const { bullets, loadPrivate, loadSite, model, postFile, reasoning, requireEnv, runSummary } = await import('../blog-draft/context.mjs');
-const { COVER_FILE, generateCover } = await import('../blog-draft/cover.mjs');
+const { COVER_FILE, accent, generateCover } = await import('../blog-draft/cover.mjs');
+const { coverShot, screenshotCover } = await import('../blog-draft/screenshot-cover.mjs');
 const { createGitHubTools } = await import('../blog-draft/github.mjs');
 const { asksForImages, imagesUsed, prepareImages } = await import('../blog-draft/images.mjs');
 const { createChat, providerOf, stageModels, untilSubmitted } = await import('../blog-draft/llm.mjs');
@@ -83,8 +87,13 @@ const privateDir = path.resolve(args.private);
 const outDir = path.resolve(args.out);
 mkdirSync(outDir, { recursive: true });
 
-const { instructions, samples, notes, briefs, excluded } = loadPrivate(privateDir);
 const { today, siteGuide, projects, categories, categoryIds, catalogue, site } = loadSite(siteDir);
+// Before a new draft, what Keith has published since the last one teaches this one: the
+// posts join his voice samples and his edits become style lessons (learn.mjs)
+const learned = job.kind === 'generate'
+  ? await (await import('./learn.mjs')).learnFromPublished({ siteDir, privateDir, repo: PRIVATE_REPO, token: process.env.GITHUB_TOKEN, model: models.check, day: today.iso })
+  : [];
+const { instructions, samples, notes, briefs, excluded } = loadPrivate(privateDir);
 // Slugs the admin's other posts hold count as taken, as folders on main already do
 const taken = new Set(choice.takenSlugs ?? []);
 site.slugTaken = (slug) => taken.has(slug);
@@ -142,6 +151,8 @@ const pipeline = createPipeline({
   siteDir,
   drafts: choice.drafts ?? [],
   github,
+  // The blog's mix, when Keith has set it on the Weekly page
+  ...(Number.isInteger(choice.takesPerOwn) ? { takesPerOwn: choice.takesPerOwn } : {}),
   stage: (name) => reportStage(job, name),
   savePost: (post) => writePost(post),
   discardPost: removePost,
@@ -197,23 +208,29 @@ async function saveImages(body) {
 
 // ---- the cover -------------------------------------------------------------------------
 
-/** The cover's bytes, after checking the site builds with it, or a note saying why there is none. */
-async function addCover(post) {
+const categoryColour = (id) => categories.find((category) => category.id === id)?.color ?? 'green';
+
+/**
+ * The cover's bytes and alt text, after checking the site builds with it, or a note saying
+ * why there is none. A showcase gets a real screenshot, the first the post shows that is big
+ * enough to be one, put on the blog's ground by code. Every other post, and a showcase with
+ * no such screenshot, gets an illustration of the writer's first scene.
+ */
+async function addCover(post, form) {
   await stage('cover', 'Cover');
   try {
-    const image = await generateCover({
-      siteDir,
-      title: post.title,
-      idea: post.cover_idea,
-      color: categories.find((category) => category.id === post.category)?.color ?? 'green',
-    });
-    writePost(post, { cover: true });
+    const shot = form === 'showcase' ? await coverShot(post.body, fetchedImages) : null;
+    const image = shot
+      ? await screenshotCover(shot.data, accent(siteDir, categoryColour(post.category)))
+      : await generateCover({ siteDir, title: post.title, idea: post.cover_idea, color: categoryColour(post.category), style: choice.coverStyle });
+    const alt = shot ? shot.alt : post.cover_alt;
+    writePost({ ...post, cover_alt: alt }, { cover: true });
     writeFileSync(path.join(writtenDir, COVER_FILE), image);
     await stage('checking', 'Checks');
-    if (buildSite(siteDir)) return { note: 'No cover: the site would not build with the generated image, so it was left out.' };
-    return { image };
+    if (buildSite(siteDir)) return { note: 'No cover: the site would not build with the cover image, so it was left out.' };
+    return { image, alt, note: shot ? `The cover is the screenshot ${shot.source}, not an illustration. Draw one from Details if you'd rather.` : null };
   } catch (error) {
-    return { note: `No cover: generating it failed (${error.message.slice(0, 200)}).` };
+    return { note: `No cover: making it failed (${error.message.slice(0, 200)}).` };
   }
 }
 
@@ -320,6 +337,7 @@ function briefMarkdown(brief, outcome, post, problems, run = {}) {
     chosen ? `- Form: ${chosen.form}, site category \`${chosen.site_category}\`` : null,
     // Only a post the ideas desk pitched says where it came from
     chosen && typeof chosen.from_commits === 'boolean' ? `- From commits: ${chosen.from_commits ? `yes${chosen.repo ? ` (${chosen.repo})` : ''}` : 'no'}` : null,
+    chosen && typeof chosen.from_commits === 'boolean' ? `- Picked by: ${choice.card ? 'Keith, from the cards' : 'the job'}` : null,
     post ? `- Slug: \`${post.slug}\`` : null,
     `- Admin post: ${job.postId}`,
     `- Run: ${runSummary()}`,
@@ -343,17 +361,11 @@ function briefMarkdown(brief, outcome, post, problems, run = {}) {
   }
   if (brief.ask) {
     lines.push(
-      '## Asked Keith',
+      '## Angles offered to Keith',
       '',
       brief.ask.why,
       '',
-      'Angles:',
-      '',
-      bullets(brief.ask.angles.map((angle) => `${angle.title} (${angle.site_category}): ${angle.summary}`)),
-      '',
-      'Questions:',
-      '',
-      bullets(brief.ask.questions.map((question) => question.question)),
+      bullets(brief.ask.angles.map((angle, index) => `${angle.title} (${angle.site_category}): ${angle.summary}${index ? '' : ' [written]'}`)),
       '',
     );
   }
@@ -423,51 +435,67 @@ async function editPrivate(file, message, change) {
 /** The draft's questions for Keith, each with an empty answer. */
 const newQuestions = (texts) => texts.filter((text) => text.trim()).slice(0, 20).map((text) => ({ id: randomUUID().slice(0, 8), text: text.trim(), answer: '', left: false }));
 
+// What a pitch is, without what a card adds to it
+const PITCH_FIELDS = ['title', 'form', 'take', 'why_care', 'opening_line', 'source', 'from_commits', 'repo', 'needs_from_keith'];
+const rawPitch = (card) => Object.fromEntries(PITCH_FIELDS.map((key) => [key, card[key] ?? (key === 'from_commits' ? false : '')]));
+
 /**
- * Stops before writing to ask Keith for his angle. The post shows as Needs you, with the
- * angles and questions, and his answers start a second run that reuses this one's evidence.
+ * Pitches as the cards beside a draft (src/admin/editor/PitchesPanel.vue): each can be written
+ * instead, or kept for later. One Keith already sent to his ideas stays marked.
  */
-async function askKeith(brief, topic, briefFile) {
+function pitchCards(pitches, written, previous = []) {
+  const later = new Set(previous.filter((card) => card.state === 'later').map((card) => card.title));
+  return pitches.map((pitch, index) => ({ id: randomUUID().slice(0, 8), kind: 'pitch', ...rawPitch(pitch), state: index === written ? 'written' : later.has(pitch.title) ? 'later' : 'open' }));
+}
+
+/** The takes a bare topic of Keith's could have had, as cards: the first is the one written. */
+const angleCards = (angles, form) =>
+  angles.slice(0, 4).map((angle, index) => ({ id: randomUUID().slice(0, 8), kind: 'angle', title: angle.title, take: angle.summary, form, site_category: angle.site_category, state: index === 0 ? 'written' : 'open' }));
+
+/** A fresh batch of pitches for the cards, without writing anything. The draft stays as it is. */
+async function freshPitches() {
+  const { pitches } = await pipeline.pitch();
   await stage('saving', 'Saving');
-  const ask = {
-    job: job.id,
-    at: now(),
-    why: brief.ask.why,
-    angles: brief.ask.angles.slice(0, 4).map((angle) => ({ title: angle.title, summary: angle.summary, category: angle.site_category })),
-    questions: brief.ask.questions.slice(0, 3).map((question, index) => ({ id: `q${index + 1}`, text: question.question, options: question.options.slice(0, 4) })),
-  };
   current = await getItem({ pk: 'POST', sk: job.postId });
-  // Until it's written, the post goes by its idea's line
-  const title = current.title.trim() || topic.split('\n')[0].replace(/^#+\s*/, '').slice(0, 200);
-  const ai = { brief: job.id, latest: { job: job.id, kind: job.kind, at: ask.at } };
-  await update({ pk: 'POST', sk: job.postId }, { ask, title, ai, version: current.version + 1, updated: ask.at }, { expected: current.version });
-  await writeNotes({ brief, outcome: 'ask' });
-  result('ask', { reason: ask.why, brief_file: briefFile(null, 'ask') });
-  return { status: 'done', stage: 'asked', outcome: 'ask', reason: ask.why };
+  // The card the draft came from stays, so it can still be told apart from the new ones
+  const written = (current.pitches ?? []).filter((card) => card.kind === 'pitch' && card.state === 'written');
+  const cards = [...written, ...pitchCards(pitches, -1)];
+  await update({ pk: 'POST', sk: job.postId }, { pitches: cards, pitchesAt: now() });
+  const brief = { reason: 'Keith asked for a fresh batch of pitches. None was written.', pitches: pitches.map((pitch) => ({ ...rawPitch(pitch), picked: false })), evidence: [] };
+  await writeNotes({ brief, outcome: 'pitches' });
+  writeFileSync(path.join(outDir, 'brief.md'), briefMarkdown(brief, 'pitches', null, []));
+  result('pitches', { pitches: pitches.length, brief_file: `${today.iso}-pitches-${job.id.slice(0, 8)}.md` });
+  return { status: 'done', stage: 'done', outcome: 'pitches' };
 }
 
 async function generate() {
+  if (choice.pitchOnly) return freshPitches();
   const snap = job.snapshot;
   const topic = snap.notes.trim();
   const roughDraft = snap.body.trim();
-  const requested = !!(topic || roughDraft);
+  // A card Keith chose to have written instead of the draft beside it
+  const cards = current.pitches ?? [];
+  const card = choice.card ? (cards.find((item) => item.id === choice.card) ?? null) : null;
+  if (choice.card && !card) throw new Error('The pitch this run was asked to write is no longer on the post');
+  const pitchList = cards.filter((item) => item.kind === 'pitch');
+  const chosen = card?.kind === 'pitch' ? { pitches: pitchList.map(rawPitch), index: pitchList.indexOf(card) } : null;
+  // A pitch is written from the pitch alone: the draft it replaces is not a rough draft
+  const requested = !chosen && !!(topic || roughDraft);
   const resumed = !!choice.resumeFrom;
   const aiChooses = !!choice.aiChooses;
   const mode = { requested, canAsk: requested && !resumed && !aiChooses, resumed, aiChooses };
-  // A run after Keith answered starts from the facts the run that asked him gathered
+  // A run on another angle starts from the facts the run that offered the angles gathered
   const asked = resumed ? ((await getJson(`ai/${job.postId}/${choice.resumeFrom}.json`))?.brief ?? null) : null;
   const earlier = asked ? { facts: asked.evidence, source_files: asked.source_files ?? [], images: asked.images ?? [], angles_offered: asked.ask?.angles ?? [], best_guess: asked.chosen } : null;
-  console.log(`Generating (${catalogue.length} posts, ${notes.length} notes${topic ? ', with notes for this post' : ''}${roughDraft ? ', from a rough draft' : ''}${earlier ? ', after Keith answered' : ''}${requested ? '' : ', from pitches'})`);
+  console.log(`Generating (${catalogue.length} posts, ${notes.length} notes${topic ? ', with notes for this post' : ''}${roughDraft && !chosen ? ', from a rough draft' : ''}${earlier ? ', on another angle' : ''}${chosen ? ', from a pitch Keith picked' : requested ? '' : ', from pitches'})`);
 
-  const run = await pipeline.generate({ topic, roughDraft, mode, earlier });
+  const run = await pipeline.generate({ topic: chosen ? '' : topic, roughDraft: chosen ? '' : roughDraft, mode, earlier, chosen });
   const { brief } = run;
   const briefFile = (post, outcome, problems = []) => {
     const name = `${today.iso}-${post?.slug ?? outcome}.md`;
     writeFileSync(path.join(outDir, 'brief.md'), briefMarkdown(brief, outcome, post, problems, run));
     return name;
   };
-
-  if (run.outcome === 'ask') return askKeith(brief, topic, briefFile);
 
   if (run.outcome === 'failed') {
     await writeNotes({ brief, outcome: 'failed', reason: run.reason, attempts: run.attempts });
@@ -476,10 +504,18 @@ async function generate() {
   }
 
   const post = run.post;
-  const covered = run.problems.length ? { note: null } : await addCover(post);
+  const covered = run.problems.length ? { note: null } : await addCover(post, run.form);
   await stage('saving', 'Saving');
   if (covered.image) await putObject(`posts/${job.postId}/${COVER_FILE}`, covered.image, 'image/webp');
   const imageNotes = [...run.imageNotes, ...(await saveImages(post.body))];
+  // The cards beside the draft: this run's pitches or angles, or the ones it was picked from
+  const nextCards = card
+    ? cards.map((item) => ({ ...item, state: item.id === card.id ? 'written' : item.state === 'written' ? 'open' : item.state }))
+    : brief.pitches.length
+      ? pitchCards(brief.pitches, brief.pitches.findIndex((pitch) => pitch.picked))
+      : run.angles.length > 1
+        ? angleCards(run.angles, run.form)
+        : [];
   const fields = {
     title: post.title,
     slug: snap.slugTouched && snap.slug ? snap.slug : post.slug,
@@ -495,7 +531,15 @@ async function generate() {
     // editor Keith may write to the site's limit, or past it where his own points need it.
     form: run.form,
     maxWords: Math.max(run.limit, MAX_WORDS),
-    ...(covered.image ? { cover: COVER_FILE, coverAlt: post.cover_alt } : {}),
+    pitches: nextCards,
+    pitchesAt: now(),
+    // The run whose research another angle starts from
+    pitchesJob: card?.kind === 'angle' ? (current.pitchesJob ?? null) : run.angles.length > 1 ? job.id : null,
+    // The scenes the writer proposed for the cover: the first is drawn unless a screenshot was used
+    coverScenes: (post.cover_scenes ?? []).slice(0, 3),
+    // A new draft starts a new thread of revisions
+    thread: [],
+    ...(covered.image ? { cover: COVER_FILE, coverAlt: covered.alt } : {}),
   };
   const { version, beforeId } = await save(fields, { before: 'Before generating', after: `Generated by ${model}`, kind: 'generated' });
   const facts = run.facts;
@@ -505,6 +549,7 @@ async function generate() {
     ...(facts?.applied.length ? [`The fact check corrected ${facts.applied.length} ${facts.applied.length === 1 ? 'fact' : 'facts'} in place. Check the share blurbs don't repeat the old ${facts.applied.length === 1 ? 'one' : 'ones'}.`] : []),
     ...imageNotes,
     ...(covered.note ? [covered.note] : []),
+    ...learned.map((line) => `Learned before this run: ${line}`),
   ];
   // What only Keith can settle: the writer's notes, then what the fact check couldn't
   const notesForKeith = [
@@ -532,19 +577,24 @@ async function generate() {
 
 /** The brief of the run that generated this post, split into what may reach the model and what stays out. */
 async function earlierBrief() {
-  if (!current.ai?.brief) return { forPost: '', reasons: '' };
+  if (!current.ai?.brief) return { forPost: '', reasons: '', take: '' };
   const brief = (await getJson(`ai/${job.postId}/${current.ai.brief}.json`))?.brief ?? null;
-  if (!brief) return { forPost: '', reasons: '' };
+  if (!brief) return { forPost: '', reasons: '', take: '' };
   // Why the topic was chosen, and what else was on the table, is never for the post
   const reasons = JSON.stringify({ reason: brief.reason, shortlist: brief.shortlist ?? [], pitches: (brief.pitches ?? []).filter((pitch) => !pitch.picked) });
-  if (!brief.chosen) return { forPost: '', reasons };
+  if (!brief.chosen) return { forPost: '', reasons, take: '' };
   const facts = (brief.evidence ?? []).map((item) => `- ${item.status && item.status !== 'verified' ? `[${item.status}] ` : ''}${item.claim} (${item.source})`);
-  return { forPost: [`The take: ${brief.chosen.thesis}`, '', 'Facts:', ...(facts.length ? facts : ['- None'])].join('\n'), reasons };
+  return { forPost: [`The take: ${brief.chosen.thesis}`, '', 'Facts:', ...(facts.length ? facts : ['- None'])].join('\n'), reasons, take: brief.chosen.thesis ?? '' };
 }
+
+// How much of one revision the post's thread keeps
+const THREAD_ENTRIES = 20;
+const THREAD_REQUEST = 4000;
 
 async function revise() {
   await stage('revising', 'Revision');
   const snap = job.snapshot;
+  const scope = choice.scope === 'rewrite' ? 'rewrite' : 'touchup';
   // The build needs a folder; a post without a usable slug yet borrows one for the check
   const slug = snap.slug && !checkSlug(snap.slug, { ...site, ownSlug: snap.slug }) ? snap.slug : 'admin-revision-in-progress';
   site.ownSlug = slug;
@@ -570,7 +620,8 @@ async function revise() {
   const searchNotes = asksForImages(imageFeedback)
     ? await findImages({ title: snap.title, body: snap.body, feedback, notes: snap.notes, taken: new Set(files.map((file) => file.name)) })
     : [];
-  const { forPost, reasons } = await earlierBrief();
+  const { forPost, reasons, take } = await earlierBrief();
+  const thread = current.thread ?? [];
   const merged = (post) => ({ ...base, title: post.title, description: post.description, category: post.category, tags: post.tags, share: post.share, body: post.body });
   const written = await pipeline.revise({
     original,
@@ -582,6 +633,9 @@ async function revise() {
     reasons,
     form: current.form ?? null,
     limit: revisionLimit(current),
+    scope,
+    take,
+    thread,
     images: fetchedImages,
     save: (post) => writePost(merged(post), { files, frontmatter: current.frontmatter ?? {} }),
     discard: () => writePost(base, { files, frontmatter: current.frontmatter ?? {} }),
@@ -615,18 +669,39 @@ async function revise() {
     questions: nextQuestions,
     gaps: findGaps(post.body).length,
     revisions: count + 1,
+    // What Keith asked for and what changed, for the Revise panel and for the next revision
+    thread: [
+      ...thread,
+      {
+        job: job.id,
+        at: now(),
+        scope,
+        request: (choice.request ?? '').trim().slice(0, THREAD_REQUEST),
+        notes: (choice.highlights ?? []).map((item) => ({ quote: item.quote.slice(0, 300), note: item.note.slice(0, 1000) })),
+        answers: answeredQuestions.length,
+        briefChanged: (choice.notes ?? []).length > 0,
+        changes: post.changes.slice(0, 12),
+      },
+    ].slice(-THREAD_ENTRIES),
   };
-  const { version, beforeId } = await save(fields, { before: 'Before revision', after: `Revision ${count + 1}`, kind: 'revised' });
+  const { version, beforeId } = await save(fields, { before: scope === 'rewrite' ? 'Before the rewrite' : 'Before revision', after: scope === 'rewrite' ? `Rewrite (revision ${count + 1})` : `Revision ${count + 1}`, kind: 'revised' });
   const lessons = choice.learn === false ? [] : post.style_lessons;
   const saved = lessons.length
     ? await editPrivate(LESSONS_FILE, `Saved style lessons from the revision of "${post.title}"`, (text) => reviseLessons(text, today.iso, post.title, lessons))
     : { error: null };
   await writeNotes({
     outcome: 'revised',
+    scope,
     changes: post.changes,
     lessons,
     titleAlternatives: post.title_alternatives ?? [],
-    writingNotes: [...imageNotes, ...(saved.error ? [saved.error] : [])],
+    reviews: written.reviews,
+    punchedUp: written.punchedUp,
+    writingNotes: [
+      ...(written.punchedUp ? ["The rewrite didn't hold the bus test's reader at first, so the writer punched it up once."] : []),
+      ...imageNotes,
+      ...(saved.error ? [saved.error] : []),
+    ],
     notesForKeith: post.notes_for_keith,
     problems: written.problems,
     attempts: written.attempts,
@@ -641,12 +716,16 @@ async function newCover() {
   // Keith's direction is the scene itself, word for word, so the model only writes its alt text.
   // Without one, the model picks a scene from the post.
   const direction = choice.instruction?.trim();
-  const reply = await untilSubmitted({
-    chat: createChat({ model: models.small, effort: 'low', system: prompts.coverInstructions(direction), tools: [prompts.coverTool()] }),
-    content: direction ? `The scene: ${direction}` : `Title: ${snap.title}\nDescription: ${snap.description}\n\nThe post:\n${snap.body.slice(0, 6000)}`,
-    submit: 'submit_cover',
-    mustSubmit: true,
-  });
+  // One of the scenes the writer proposed with the draft already has its alt text
+  const proposed = !direction && choice.scene?.scene?.trim() ? choice.scene : null;
+  const reply = proposed
+    ? { cover_idea: proposed.scene.trim(), cover_alt: (proposed.alt || proposed.scene).trim() }
+    : await untilSubmitted({
+        chat: createChat({ model: models.small, effort: 'low', system: prompts.coverInstructions(direction), tools: [prompts.coverTool()] }),
+        content: direction ? `The scene: ${direction}` : `Title: ${snap.title}\nDescription: ${snap.description}\n\nThe post:\n${snap.body.slice(0, 6000)}`,
+        submit: 'submit_cover',
+        mustSubmit: true,
+      });
   if (!reply) throw new Error('The cover scene was never submitted');
   const cover_idea = direction || reply.cover_idea;
   const { cover_alt } = reply;
@@ -654,8 +733,8 @@ async function newCover() {
     siteDir,
     title: snap.title,
     idea: cover_idea,
-    color: categories.find((category) => category.id === snap.category)?.color ?? 'green',
-    quotedText: !!direction,
+    color: categoryColour(snap.category),
+    style: choice.coverStyle,
     houseStyle: !(direction && choice.overrideStyle),
   });
   await stage('saving', 'Saving');

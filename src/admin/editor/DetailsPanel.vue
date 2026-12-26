@@ -1,6 +1,7 @@
 <script setup>
 // The post's frontmatter: slug, description, category, tags, cover and share blurbs. Edits go
-// straight into `post`, which the editor autosaves.
+// straight into `post`, which the editor autosaves. The cover can also be one of the scenes
+// the writer proposed with the draft, or one of the post's own screenshots.
 import { computed, ref } from 'vue';
 import { shareRules } from '../../lib/share.ts';
 import { SITE } from '../../lib/site.ts';
@@ -14,8 +15,12 @@ const props = defineProps({
   categories: { type: Array, default: () => [] },
   coverUrl: { type: String, default: null },
   busy: { type: Boolean, default: false },
+  /** The scenes the writer proposed for the cover, each { scene, alt } */
+  scenes: { type: Array, default: () => [] },
+  /** The post's own images, each { name, url }, which can stand as the cover */
+  shots: { type: Array, default: () => [] },
 });
-const emit = defineEmits(['cover', 'remove-cover', 'regenerate']);
+const emit = defineEmits(['cover', 'remove-cover', 'regenerate', 'scene', 'image-cover']);
 
 const NETWORKS = { linkedin: 'LinkedIn', x: 'X', bluesky: 'Bluesky', threads: 'Threads', mastodon: 'Mastodon', facebook: 'Facebook' };
 
@@ -79,6 +84,20 @@ function pickedCover(event) {
         <button v-if="post.cover" type="button" class="btn small quiet" :disabled="busy" @click="emit('remove-cover')">Remove</button>
       </div>
       <input ref="coverPicker" type="file" accept="image/*" hidden @change="pickedCover" />
+      <details v-if="scenes.length || shots.length" class="others">
+        <summary class="label"><span>Other covers</span><span class="muted">{{ [scenes.length ? 'scenes to draw' : '', shots.length ? 'your screenshots' : ''].filter(Boolean).join(', ') }}</span></summary>
+        <div v-for="(scene, index) in scenes" :key="scene.scene" class="scene">
+          <span>{{ scene.scene }}</span>
+          <button type="button" class="btn small ai" :disabled="busy" @click="emit('scene', index)"><Icon name="sparkles" />Draw this</button>
+        </div>
+        <p v-if="scenes.length" class="muted hint">The writer proposed these with the draft. Drawing one costs what a cover costs, and the current cover stays in History.</p>
+        <div v-if="shots.length" class="shots">
+          <button v-for="shot in shots" :key="shot.name" type="button" class="shot" :disabled="busy" :aria-label="`Use ${shot.name} as the cover`" @click="emit('image-cover', shot.name)">
+            <img :src="shot.url" alt="" loading="lazy" /><span>Use as cover</span>
+          </button>
+        </div>
+        <p v-if="shots.length" class="muted hint">A screenshot goes on the blog's dark ground with rounded corners. Nothing is drawn, so it's free and it's the real thing.</p>
+      </details>
     </div>
 
     <label v-if="post.cover" class="field">
@@ -208,6 +227,68 @@ function pickedCover(event) {
 
 .btn.quiet {
   color: var(--secondary);
+}
+
+.others summary {
+  cursor: pointer;
+  min-height: 32px;
+  align-items: center;
+}
+
+.others[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.scene {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: flex-start;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  font-size: 14px;
+}
+
+.shots {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.shot {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--ground);
+  color: var(--secondary);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.shot:hover:not(:disabled) {
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+
+.shot:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.shot img {
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  object-fit: cover;
+  object-position: top;
+  border-radius: 6px;
 }
 
 .btn.ai {
