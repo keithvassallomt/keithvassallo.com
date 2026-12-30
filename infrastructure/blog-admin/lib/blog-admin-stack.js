@@ -209,13 +209,13 @@ export class BlogAdminStack extends Stack {
     // The VAPID private key that signs the pushes is an SSM SecureString made by hand.
     const notifier = new lambdaNode.NodejsFunction(this, 'Notifier', {
       entry: path.join(HERE, '..', 'lambda', 'notifier', 'index.mjs'),
-      runtime: lambda.Runtime.NODEJS_22_X,
+      runtime: new lambda.Runtime('nodejs26.x', lambda.RuntimeFamily.NODEJS),
       architecture: lambda.Architecture.ARM_64,
       memorySize: 256,
       timeout: Duration.seconds(30),
       bundling: {
         format: lambdaNode.OutputFormat.ESM,
-        target: 'node22',
+        target: 'node26',
         mainFields: ['module', 'main'],
         minify: true,
         externalModules: [],
@@ -268,7 +268,7 @@ export class BlogAdminStack extends Stack {
     // ---- the API ------------------------------------------------------------------------
     const api = new lambdaNode.NodejsFunction(this, 'Api', {
       entry: path.join(HERE, '..', 'lambda', 'api', 'index.mjs'),
-      runtime: lambda.Runtime.NODEJS_22_X,
+      runtime: new lambda.Runtime('nodejs26.x', lambda.RuntimeFamily.NODEJS),
       // x86_64 because the preview's Markdown processor, Sätteri, is a native module, and it is
       // installed on the (x86_64 Linux) machine that deploys
       architecture: lambda.Architecture.X86_64,
@@ -276,7 +276,7 @@ export class BlogAdminStack extends Stack {
       timeout: Duration.seconds(20),
       bundling: {
         format: lambdaNode.OutputFormat.ESM,
-        target: 'node22',
+        target: 'node26',
         mainFields: ['module', 'main'],
         minify: true,
         sourceMap: true,
